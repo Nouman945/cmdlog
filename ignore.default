@@ -21,5 +21,5 @@ xox[abprs]-[a-z0-9-]{10,}
 akia[a-z0-9]{16}
 # passwords given on the command line
 sshpass[[:space:]]+-p
-(mysql|mysqldump|mariadb)[[:space:]].*[[:space:]]-p[^[:space:]]
-curl[[:space:]].*[[:space:]](-u|--user)[[:space:]]+[^[:space:]:]+:[^[:space:]$]
+(mysql|mysqldump|mariadb)[[:space:]](.*[[:space:]])?-p[^[:space:]]
+curl[[:space:]](.*[[:space:]])?(-u|--user)[[:space:]]+[^[:space:]:]+:[^[:space:]$]

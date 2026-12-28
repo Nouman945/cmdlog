@@ -1,13 +1,13 @@
-# cmdlog: bash command history with time, folder, duration and exit code
+# cmdlog: bash and zsh command history with time, folder, duration and exit code
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Shell: bash 5+](https://img.shields.io/badge/shell-bash%205%2B-4EAA25)
+![Shell: bash 5+ and zsh 5+](https://img.shields.io/badge/shell-bash%205%2B%20%7C%20zsh%205%2B-4EAA25)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
 
-cmdlog is a shell history logger for Linux. It records every command you run in bash together with **when** you ran it, **in which folder**, **how long it took** and its **exit code**. Then it lets you find that command again: by folder, by day, by text, from the terminal or from a local web UI.
+cmdlog is a shell history logger for Linux. It records every command you run in bash or zsh together with **when** you ran it, **in which folder**, **how long it took** and its **exit code**. Then it lets you find that command again: by folder, by day, by text, from the terminal or from a local web UI.
 
-Plain `~/.bash_history` forgets the folder and loses commands when two terminals are open. cmdlog keeps all of it in one local SQLite file.
+Plain `~/.bash_history` and `~/.zsh_history` forget the folder, and bash loses commands when two terminals are open. cmdlog keeps all of it in one local SQLite file.
 
 <img src="docs/demo.gif" alt="cmdlog terminal demo: list the commands run in the current folder, find a starred command by its note, and pick an old command with the Alt+H fuzzy picker" width="918">
 
@@ -15,7 +15,7 @@ The same history in the local web UI:
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
-  <img src="docs/screenshot-dark.png" alt="cmdlog web UI showing bash command history grouped by day and working directory, with exit codes and durations">
+  <img src="docs/screenshot-dark.png" alt="cmdlog web UI showing shell command history grouped by day and working directory, with exit codes and durations">
 </picture>
 
 ## Features
@@ -28,14 +28,14 @@ The same history in the local web UI:
 - **Search** command text and folder names with plain words.
 - **Fuzzy picker on Alt+H** (needs [fzf](https://github.com/junegunn/fzf)). Pick an old command for the current folder and it lands on your prompt.
 - **Local web UI.** Commands grouped by day and by folder, a 6 week activity strip, click to copy, "copy with cd".
-- **Imports your existing `~/.bash_history`** on install.
-- **Fast.** The shell hook uses bash builtins only. No program is started per command.
+- **Imports your existing `~/.bash_history` and `~/.zsh_history`** on install.
+- **Fast.** The shell hooks use shell builtins only. No program is started per command.
 - **Private.** Everything stays on your machine. No account, no sync, no telemetry, no daemon.
-- **No dependencies.** One Python file (standard library only), one bash file, one HTML file.
+- **No dependencies.** One Python file (standard library only), one hook file per shell, one HTML file.
 
 ## Install
 
-Needs Linux, bash 5 or newer and Python 3.8 or newer.
+Needs Linux, Python 3.8 or newer, and bash 5 or newer or zsh 5 or newer.
 
 ```bash
 git clone https://github.com/Nouman945/cmdlog.git ~/cmdlog
@@ -44,7 +44,13 @@ git clone https://github.com/Nouman945/cmdlog.git ~/cmdlog
 
 Open a new terminal. Logging starts from there.
 
-The installer links `cmdlog` into `~/.local/bin`, adds one line to `~/.bashrc` (a backup is saved as `~/.bashrc.before-cmdlog`), adds a "Command Log" entry to your app menu and imports `~/.bash_history`.
+The installer links `cmdlog` into `~/.local/bin`, adds one line to `~/.bashrc` and to `~/.zshrc` (backups are saved as `~/.bashrc.before-cmdlog` and `~/.zshrc.before-cmdlog`), adds a "Command Log" entry to your app menu and imports your old history.
+
+A shell gets the hook line when it is your login shell or already has its rc file. To add zsh by hand, put this in `~/.zshrc`:
+
+```zsh
+. ~/cmdlog/hook.zsh  # cmdlog
+```
 
 ## Usage
 
@@ -120,7 +126,7 @@ $ cmdlog deploy staging      # search also reads the notes
 
 Press **Alt+H** at the prompt. It lists the commands you ran in the current folder and its subfolders. Enter puts the chosen one on your prompt so you can edit it before running. Ctrl+A switches to all folders, Ctrl+O switches back, Ctrl+S shows only starred commands.
 
-To use another key, set `CMDLOG_KEY` before the hook line in `~/.bashrc`, for example `CMDLOG_KEY='\C-g'`.
+To use another key, set `CMDLOG_KEY` before the hook line, for example `CMDLOG_KEY='\C-g'` in `~/.bashrc` or `CMDLOG_KEY='^G'` in `~/.zshrc`. In zsh, Alt+H is `run-help` by default and cmdlog takes the key over.
 
 ### Web UI
 
@@ -150,11 +156,11 @@ The rules match common shapes, not every possible secret. For anything unusual, 
 
 ## How it works
 
-1. `hook.bash` is sourced from `~/.bashrc`. `PS0` appends a start record to `~/.local/share/cmdlog/spool.log` right before a command runs. `PROMPT_COMMAND` appends the end record with the duration and exit code.
+1. The hook is sourced from your rc file. Right before a command runs it appends a start record to `~/.local/share/cmdlog/spool.log`. At the next prompt it appends the end record with the duration and exit code. `hook.bash` does this with `PS0` and `PROMPT_COMMAND`, `hook.zsh` with `preexec` and `precmd`.
 2. `cmdlog` moves the spool into SQLite whenever it runs.
 3. `cmdlog ui` serves `ui.html` with Python's built in HTTP server.
 
-The hook removes `ignoredups` from `HISTCONTROL`. Without that bash hides a repeated command and it could not be logged. `ignorespace` stays as it is.
+In bash, the hook removes `ignoredups` from `HISTCONTROL` and turns `ignorespace` on. Without the first, bash hides a repeated command and it could not be logged. The second is what keeps a leading-space command out of the log. The zsh hook changes no history options.
 
 ## FAQ
 
@@ -165,27 +171,27 @@ Bash does not save that. Install cmdlog, then use `cmdlog here` inside the folde
 Only if you set `HISTTIMEFORMAT`, and never the folder, duration or exit code. cmdlog saves all four for every command.
 
 **Does it slow down my prompt?**
-The hook took about 4 ms per command in my test. It uses bash builtins and subshells only, no external program.
+The hook took about 4 ms per command in bash and under 1 ms in zsh in my tests. It uses shell builtins only, no external program.
 
 **Is my shell history sent anywhere?**
 No. There is no network code apart from the localhost viewer.
 
 **Does it work with zsh or fish?**
-Not yet. It needs bash 5 or newer. macOS is not tested.
+zsh yes, from version 0.3.0. Both shells write to the same log, so you can use bash in one terminal and zsh in another. fish is not supported. macOS is not tested.
 
 **What happens when I close the terminal while a command runs?**
 The command is already in the log, because it is written when it starts. It just has no duration or exit code. While it runs, lists show it as `running`.
 
 **What is not logged?**
-Commands that match an ignore rule, commands typed with a leading space, and commands you run on a remote machine after `ssh` (only the `ssh` itself is logged). Old commands imported from `~/.bash_history` have a time only if `HISTTIMEFORMAT` was set, and never a folder.
+Commands that match an ignore rule, commands typed with a leading space, and commands you run on a remote machine after `ssh` (only the `ssh` itself is logged). Old history is imported only where it has a time: bash lines written with `HISTTIMEFORMAT` set, zsh lines written with `EXTENDED_HISTORY` set. Imported commands never have a folder.
 
 **How is this different from Atuin, McFly or hstr?**
-[Atuin](https://github.com/atuinsh/atuin) does more, like syncing history between machines and supporting zsh and fish. cmdlog is the small option: no binary to install, no sync, and a browser view that groups your history by folder. If you only want better Ctrl+R, [McFly](https://github.com/cantino/mcfly) and [hstr](https://github.com/dvorka/hstr) are good choices.
+[Atuin](https://github.com/atuinsh/atuin) does more, like syncing history between machines and supporting fish. cmdlog is the small option: no binary to install, no sync, and a browser view that groups your history by folder. If you only want better Ctrl+R, [McFly](https://github.com/cantino/mcfly) and [hstr](https://github.com/dvorka/hstr) are good choices.
 
 ## Uninstall
 
 ```bash
-sed -i '/# cmdlog$/d' ~/.bashrc
+sed -i '/# cmdlog$/d' ~/.bashrc ~/.zshrc 2>/dev/null
 rm ~/.local/bin/cmdlog ~/.local/share/applications/cmdlog.desktop
 rm -r ~/.local/share/cmdlog    # this deletes the log
 ```

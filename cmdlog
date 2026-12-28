@@ -23,7 +23,7 @@ DATA = Path(
 DB = DATA / "cmdlog.db"
 SPOOL = DATA / "spool.log"
 PIDFILE = DATA / "ui.pid"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 PORT = int(os.environ.get("CMDLOG_PORT", "8790"))
 IDLE_SECONDS = 15 * 60
 IMPORT_SESSION = "bash_history"
@@ -129,36 +129,69 @@ def ingest(db):
         f.unlink(missing_ok=True)
 
 
-def import_history(db, path):
-    """Load ~/.bash_history entries that carry a timestamp. The folder is unknown for these."""
-    row = db.execute(
-        "SELECT MIN(ts) FROM commands WHERE session != ?", (IMPORT_SESSION,)
-    ).fetchone()
-    cutoff = row[0] or time.time()
+def unmetafy(data):
+    """zsh stores some bytes in its history file as 0x83 followed by the byte XOR 32."""
+    out, it = bytearray(), iter(data)
+    for b in it:
+        out.append(next(it, 0x20) ^ 32 if b == 0x83 else b)
+    return bytes(out)
+
+
+def read_bash_history(text):
+    """Entries are a '#<epoch>' line followed by the command, when HISTTIMEFORMAT was set."""
     rows, ts, buf = [], None, []
 
     def flush():
         cmd = "\n".join(buf).strip()
-        if ts and cmd and ts < cutoff:
-            rows.append((float(ts), cmd, IMPORT_SESSION))
+        if ts and cmd:
+            rows.append((float(ts), None, cmd))
 
-    try:
-        lines = Path(path).read_text(errors="replace").splitlines()
-    except OSError as e:
-        sys.exit(f"cmdlog: cannot read {path}: {e}")
-    for line in lines:
+    for line in text.splitlines():
         if re.fullmatch(r"#\d{9,11}", line):
             flush()
             ts, buf = int(line[1:]), []
         else:
             buf.append(line)
     flush()
-    hidden = ignored([r[1] for r in rows])
+    return rows
+
+
+def read_zsh_history(text):
+    """Entries are ': <epoch>:<seconds>;command', when EXTENDED_HISTORY was set."""
+    rows, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r": (\d{9,11}):(\d+);(.*)", line)
+        if m:
+            cur = [float(m.group(1)), int(m.group(2)) * 1000 or None, m.group(3)]
+            rows.append(cur)
+        elif cur:
+            # A command over several lines ends each line but the last with a backslash.
+            cur[2] = cur[2].rstrip("\\") + "\n" + line
+    return [(ts, dur, cmd.strip()) for ts, dur, cmd in rows if cmd.strip()]
+
+
+def import_history(db, path):
+    """Load old commands from a bash or zsh history file. The folder is unknown for these."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        sys.exit(f"cmdlog: cannot read {path}: {e}")
+    if re.search(rb"^: \d{9,11}:\d+;", data, re.M):
+        rows = read_zsh_history(unmetafy(data).decode("utf-8", "replace"))
+    else:
+        rows = read_bash_history(data.decode("utf-8", "replace"))
+    # Only commands from before the hook was installed, so nothing is logged twice.
+    first = db.execute(
+        "SELECT MIN(ts) FROM commands WHERE session != ?", (IMPORT_SESSION,)
+    ).fetchone()[0] or time.time()
+    rows = [r for r in rows if r[0] < first]
+    hidden = ignored([r[2] for r in rows])
     rows = [r for i, r in enumerate(rows) if i not in hidden]
     before = db.total_changes
     with db:
         db.executemany(
-            "INSERT OR IGNORE INTO commands(ts, cmd, session) VALUES(?,?,?)", rows
+            "INSERT OR IGNORE INTO commands(ts, dur_ms, cmd, session) VALUES(?,?,?,?)",
+            [(ts, dur, cmd, IMPORT_SESSION) for ts, dur, cmd in rows],
         )
     return db.total_changes - before
 
@@ -283,9 +316,8 @@ MATCHER = r"""
 n=$1; shift
 rules=("${@:1:n}")
 while IFS= read -r -d "" key && IFS= read -r -d "" cmd; do
-  lc=${cmd,,}
   for p in "${rules[@]}"; do
-    if [[ $lc =~ $p ]]; then printf '%s\t%s\n' "$key" "$p"; break; fi
+    if [[ $cmd =~ $p ]]; then printf '%s\t%s\n' "$key" "$p"; break; fi
   done
 done
 """
@@ -296,7 +328,8 @@ def ignored(cmds, rules=None):
     rules = all_rules() if rules is None else rules
     if not rules or not cmds:
         return {}
-    feed = "".join(f"{i}\0{c}\0" for i, c in enumerate(cmds))
+    # Lowercased here and not in bash, so the old bash 3.2 on macOS can run the matcher too.
+    feed = "".join(f"{i}\0{c.lower()}\0" for i, c in enumerate(cmds))
     res = subprocess.run(
         ["bash", "-c", MATCHER, "_", str(len(rules)), *rules],
         input=feed.encode("utf-8", "replace"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -733,8 +766,18 @@ def cmd_stats(a, db):
 
 
 def cmd_import(a, db):
-    n = import_history(db, a.file or f"{HOME}/.bash_history")
-    print(f"Imported {n} commands from bash history. Their folder is not known.")
+    if a.file:
+        files = [a.file]
+    else:
+        zdot = os.environ.get("ZDOTDIR") or HOME
+        files = [f for f in (f"{HOME}/.bash_history", f"{zdot}/.zsh_history", f"{zdot}/.histfile")
+                 if os.path.isfile(f)]
+        if not files:
+            print("No bash or zsh history file found.")
+            return
+    for f in files:
+        n = import_history(db, f)
+        print(f"Imported {n} commands from {short(f)}. Their folder is not known.")
 
 
 # ---------- browser view ----------
@@ -782,6 +825,11 @@ def cmd_ui(a, db):
             time.sleep(0.1)
         else:
             sys.exit(f"cmdlog: the viewer did not start. See {DATA / 'ui.log'}")
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        print(url)
+        return
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         print(url)
         return
@@ -1038,7 +1086,7 @@ def main():
     p.add_argument("--match", help="delete every command containing this text")
     p.add_argument("-y", "--yes", action="store_true", help="do not ask")
     add("stats", cmd_stats, "totals and where the data lives", parents=())
-    add("import-history", cmd_import, "load old commands from ~/.bash_history", parents=()).add_argument(
+    add("import-history", cmd_import, "load old commands from your bash and zsh history", parents=()).add_argument(
         "file", nargs="?")
     add("serve", cmd_serve, parents=())
     p = add("_fzf", cmd_fzf_feed, parents=())

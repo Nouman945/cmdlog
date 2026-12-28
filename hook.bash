@@ -20,9 +20,10 @@ __cmdlog_defaults=()
 export CMDLOG_SESSION=$__cmdlog_sid
 
 # With ignoredups a repeated command never reaches the history list, so it could not be logged.
-# ignorespace stays: a command typed with a leading space is not logged.
+# ignorespace is what keeps a command typed with a leading space out of the log, so it is always on.
 HISTCONTROL=${HISTCONTROL//ignoreboth/ignorespace}
 HISTCONTROL=${HISTCONTROL//ignoredups/}
+[[ :$HISTCONTROL: == *:ignorespace:* ]] || HISTCONTROL=${HISTCONTROL:+$HISTCONTROL:}ignorespace
 
 __cmdlog_load() {
   local line
