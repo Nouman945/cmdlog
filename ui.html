@@ -348,8 +348,15 @@ function params(withTime = true) {
   }
   return p;
 }
+// 503 means cmdlog was updated and the viewer is restarting itself with the new code.
+async function reloadIfRestarting(r) {
+  if (r.status !== 503) return;
+  setTimeout(() => location.reload(), 900);
+  await new Promise(() => {});
+}
 async function api(path) {
   const r = await fetch(path);
+  await reloadIfRestarting(r);
   if (!r.ok) throw new Error(r.status);
   return r.json();
 }
@@ -533,12 +540,14 @@ function renderList(data) {
   closeVisit();
 }
 
-function post(path, body) {
-  return fetch(path, {
+async function post(path, body) {
+  const r = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Cmdlog": "1" },
     body: JSON.stringify(body),
   });
+  await reloadIfRestarting(r);
+  return r;
 }
 function noteEditor(current, saveLabel, onSave) {
   const form = el("form", "editor");

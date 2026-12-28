@@ -23,7 +23,7 @@ DATA = Path(
 DB = DATA / "cmdlog.db"
 SPOOL = DATA / "spool.log"
 PIDFILE = DATA / "ui.pid"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 PORT = int(os.environ.get("CMDLOG_PORT", "8790"))
 IDLE_SECONDS = 15 * 60
 IMPORT_SESSION = "bash_history"
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS commands(
 CREATE UNIQUE INDEX IF NOT EXISTS commands_uniq ON commands(ts, session, cmd);
 CREATE INDEX IF NOT EXISTS commands_cwd ON commands(cwd, ts);
 CREATE INDEX IF NOT EXISTS commands_cmd ON commands(cmd);
+CREATE INDEX IF NOT EXISTS commands_session ON commands(session, ts);
 CREATE TABLE IF NOT EXISTS stars(
   id INTEGER PRIMARY KEY,
   cmd TEXT NOT NULL,
@@ -170,7 +171,10 @@ def esc_like(s):
 
 # Every list query joins the stars so a row knows if it is starred and a search also reads the notes.
 FROM = "FROM commands c LEFT JOIN stars s ON s.cmd = c.cmd AND s.cwd = IFNULL(c.cwd, '')"
-COLS = "c.id, c.ts, c.dur_ms, c.exit_code, c.cwd, c.cmd, c.session, s.id AS star, s.note"
+COLS = (
+    "c.id, c.ts, c.dur_ms, c.exit_code, c.cwd, c.cmd, c.session, s.id AS star, s.note,"
+    " (SELECT MAX(x.ts) FROM commands x WHERE x.session = c.session) AS session_last"
+)
 
 
 def build_where(q=None, dir=None, sub=False, nodir=False, since=None, until=None,
@@ -219,6 +223,9 @@ def select(db, flt, limit=0, before=None):
 def is_running(r):
     """A row with no result whose shell is still alive is a command that has not finished."""
     if r["exit_code"] is not None or r["dur_ms"] is not None:
+        return False
+    # A shell runs one command at a time, so only its newest command can still be running.
+    if r["ts"] != r["session_last"]:
         return False
     pid, _, born = (r["session"] or "").partition("-")
     if not (pid.isdigit() and born.isdigit()):
@@ -442,15 +449,27 @@ def filters(a, default_dir=None):
     return dict(q=words, dir=d, sub=a.recursive, since=since, until=until, failed=a.failed)
 
 
+def listing(db, flt, limit):
+    """Rows for a list, minus this terminal's command with no result yet: the cmdlog call asking for the list."""
+    rows = select(db, flt, limit + 1 if limit else 0)
+    me = os.environ.get("CMDLOG_SESSION")
+    if me:
+        rows = [
+            r for r in rows
+            if not (r["session"] == me and r["exit_code"] is None and r["dur_ms"] is None)
+        ]
+    return rows[:limit] if limit else rows
+
+
 def cmd_list(a, db):
     flt = filters(a)
-    rows = select(db, flt, a.limit if a.limit is not None else 40)
+    rows = listing(db, flt, a.limit if a.limit is not None else 40)
     print_rows(rows[::-1], a)
 
 
 def cmd_here(a, db):
     flt = filters(a, default_dir=shell_cwd())
-    rows = select(db, flt, a.limit if a.limit is not None else 40)
+    rows = listing(db, flt, a.limit if a.limit is not None else 40)
     print_rows(rows[::-1], a, show_dir=a.recursive)
 
 
@@ -464,7 +483,7 @@ def cmd_span(a, db):
         flt["since"] = (start - dt.timedelta(days=6)).timestamp()
     else:
         flt["since"] = start.timestamp()
-    rows = select(db, flt, a.limit or 0)
+    rows = listing(db, flt, a.limit or 0)
     print_rows(rows[::-1], a)
 
 
@@ -512,17 +531,21 @@ def cmd_top(a, db):
 
 def fzf_lines(db, dir=None, starred=False):
     w, p = build_where(dir=dir, sub=True, starred=starred)
+    # The picker is for running a command again, so cmdlog's own calls are left out.
+    w += (" AND " if w else "WHERE ") + "c.cmd NOT LIKE 'cmdlog%'"
     rows = db.execute(
         f"SELECT MAX(c.id) id, MAX(c.ts) ts, c.cwd cwd, c.cmd cmd, s.id star, s.note note {FROM} {w}"
         " GROUP BY c.cmd, c.cwd ORDER BY ts DESC LIMIT 20000", p
     ).fetchall()
     out = []
+    year = dt.date.today().year
     for r in rows:
         t = dt.datetime.fromtimestamp(r["ts"])
+        when = f"{t:%d %b %H:%M}" if t.year == year else f"{t:%d %b %Y} "
         star = "\x1b[33m★\x1b[0m " if r["star"] else ""
         note = f"  \x1b[33m# {r['note']}\x1b[0m" if r["star"] and r["note"] else ""
         out.append(
-            f"{r['id']}\t\x1b[2m{t:%d %b %y %H:%M}\x1b[0m\t"
+            f"{r['id']}\t\x1b[2m{when}\x1b[0m\t"
             f"\x1b[36m{short(r['cwd'], 30):<30}\x1b[0m\t{star}{one_line(r['cmd'])}{note}"
         )
     return out
@@ -780,7 +803,20 @@ def cmd_serve(a, db):
     from urllib.parse import parse_qs, urlparse
 
     db.close()
-    page = Path(__file__).resolve().parent / "ui.html"
+    page = SRC / "ui.html"
+    source = Path(__file__).resolve()
+    loaded = source.stat().st_mtime
+
+    def restart_if_updated(handler):
+        """A viewer left running across an upgrade would read the spool with old code and lose records."""
+        try:
+            if source.stat().st_mtime == loaded:
+                return False
+        except OSError:
+            return False
+        handler.reply({"restart": True}, code=503)
+        handler.wfile.flush()
+        os.execv(sys.executable, [sys.executable, str(source), "serve"])
     hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
     last_seen = [time.time()]
 
@@ -801,7 +837,7 @@ def cmd_serve(a, db):
     def row_json(r):
         d = dict(r)
         d["running"] = is_running(r)
-        del d["session"]
+        del d["session"], d["session_last"]
         return d
 
     class Handler(BaseHTTPRequestHandler):
@@ -830,7 +866,7 @@ def cmd_serve(a, db):
             # The Host check stops DNS rebinding from another site reading the log.
             if self.headers.get("Host") in hosts:
                 last_seen[0] = time.time()
-                return True
+                return not restart_if_updated(self)
             self.reply({"error": "forbidden"}, code=403)
             return False
 
@@ -842,7 +878,7 @@ def cmd_serve(a, db):
             if u.path == "/":
                 return self.reply(page.read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/ping":
-                return self.reply({"app": "cmdlog"})
+                return self.reply({"app": "cmdlog", "version": VERSION})
             con = connect()
             try:
                 if u.path == "/api/commands":

@@ -9,6 +9,10 @@ cmdlog is a shell history logger for Linux. It records every command you run in 
 
 Plain `~/.bash_history` forgets the folder and loses commands when two terminals are open. cmdlog keeps all of it in one local SQLite file.
 
+<img src="docs/demo.gif" alt="cmdlog terminal demo: list the commands run in the current folder, find a starred command by its note, and pick an old command with the Alt+H fuzzy picker" width="918">
+
+The same history in the local web UI:
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
   <img src="docs/screenshot-dark.png" alt="cmdlog web UI showing bash command history grouped by day and working directory, with exit codes and durations">
