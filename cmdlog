@@ -23,10 +23,13 @@ DATA = Path(
 DB = DATA / "cmdlog.db"
 SPOOL = DATA / "spool.log"
 PIDFILE = DATA / "ui.pid"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PORT = int(os.environ.get("CMDLOG_PORT", "8790"))
 IDLE_SECONDS = 15 * 60
 IMPORT_SESSION = "bash_history"
+SRC = Path(__file__).resolve().parent
+IGNORE_DEFAULT = SRC / "ignore.default"
+IGNORE_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config") / "cmdlog" / "ignore"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS commands(
@@ -40,6 +43,15 @@ CREATE TABLE IF NOT EXISTS commands(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS commands_uniq ON commands(ts, session, cmd);
 CREATE INDEX IF NOT EXISTS commands_cwd ON commands(cwd, ts);
+CREATE INDEX IF NOT EXISTS commands_cmd ON commands(cmd);
+CREATE TABLE IF NOT EXISTS stars(
+  id INTEGER PRIMARY KEY,
+  cmd TEXT NOT NULL,
+  cwd TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL,
+  UNIQUE(cmd, cwd)
+);
 """
 
 
@@ -59,27 +71,26 @@ def connect():
 
 
 def parse_spool(data):
+    """Yield (kind, ts, dur_ms, exit_code, cwd, cmd, session). kind is 'start' or 'end'."""
     chunks = data.split(b"\x1e\n")
     # Whatever follows the last terminator is a record still being written.
     for rec in chunks[:-1]:
-        parts = rec.decode("utf-8", "replace").lstrip("\n").split("\x1f", 6)
-        if len(parts) != 7 or parts[0] != "1":
-            continue
-        _, t0, dur, ec, sid, cwd, cmd = parts
-        cmd = cmd.strip()
-        if not cmd:
-            continue
+        parts = rec.decode("utf-8", "replace").lstrip("\n").split("\x1f")
         try:
-            yield (
-                int(t0) / 1e6,
-                int(dur) // 1000 if dur else None,
-                int(ec),
-                cwd or None,
-                cmd,
-                sid,
-            )
+            if parts[0] == "1" and len(parts) >= 7:
+                _, t0, dur, ec, sid, cwd = parts[:6]
+                cmd = "".join(parts[6:]).strip()
+                row = ("end", int(t0) / 1e6, int(dur) // 1000 if dur else None, int(ec), cwd or None, cmd, sid)
+            elif parts[0] == "2" and len(parts) >= 5:
+                _, t0, sid, cwd = parts[:4]
+                cmd = "".join(parts[4:]).strip()
+                row = ("start", int(t0) / 1e6, None, None, cwd or None, cmd, sid)
+            else:
+                continue
         except ValueError:
             continue
+        if cmd:
+            yield row
 
 
 def ingest(db):
@@ -94,17 +105,26 @@ def ingest(db):
             files.append(claimed)
     except FileNotFoundError:
         pass
+    insert = (
+        "INSERT OR IGNORE INTO commands(ts, dur_ms, exit_code, cwd, cmd, session)"
+        " VALUES(?,?,?,?,?,?)"
+    )
     for f in files:
         try:
             data = f.read_bytes()
         except FileNotFoundError:
             continue
         with db:
-            db.executemany(
-                "INSERT OR IGNORE INTO commands(ts, dur_ms, exit_code, cwd, cmd, session)"
-                " VALUES(?,?,?,?,?,?)",
-                parse_spool(data),
-            )
+            for kind, ts, dur, ec, cwd, cmd, sid in parse_spool(data):
+                if kind == "end":
+                    # The start record made the row. The end record fills in the result.
+                    done = db.execute(
+                        "UPDATE commands SET dur_ms = ?, exit_code = ? WHERE ts = ? AND session = ?",
+                        (dur, ec, ts, sid),
+                    )
+                    if done.rowcount:
+                        continue
+                db.execute(insert, (ts, dur, ec, cwd, cmd, sid))
         f.unlink(missing_ok=True)
 
 
@@ -132,6 +152,8 @@ def import_history(db, path):
         else:
             buf.append(line)
     flush()
+    hidden = ignored([r[1] for r in rows])
+    rows = [r for i, r in enumerate(rows) if i not in hidden]
     before = db.total_changes
     with db:
         db.executemany(
@@ -146,43 +168,138 @@ def esc_like(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# Every list query joins the stars so a row knows if it is starred and a search also reads the notes.
+FROM = "FROM commands c LEFT JOIN stars s ON s.cmd = c.cmd AND s.cwd = IFNULL(c.cwd, '')"
+COLS = "c.id, c.ts, c.dur_ms, c.exit_code, c.cwd, c.cmd, c.session, s.id AS star, s.note"
+
+
 def build_where(q=None, dir=None, sub=False, nodir=False, since=None, until=None,
-                failed=False, before=None):
+                failed=False, before=None, starred=False):
     w, p = [], []
     for word in (q or "").split():
         like = f"%{esc_like(word)}%"
-        w.append("(cmd LIKE ? ESCAPE '\\' OR cwd LIKE ? ESCAPE '\\')")
-        p += [like, like]
+        w.append(
+            "(c.cmd LIKE ? ESCAPE '\\' OR c.cwd LIKE ? ESCAPE '\\' OR s.note LIKE ? ESCAPE '\\')"
+        )
+        p += [like, like, like]
     if nodir:
-        w.append("cwd IS NULL")
+        w.append("c.cwd IS NULL")
     elif dir:
         if sub:
-            w.append("(cwd = ? OR cwd LIKE ? ESCAPE '\\')")
+            w.append("(c.cwd = ? OR c.cwd LIKE ? ESCAPE '\\')")
             p += [dir, esc_like(dir.rstrip("/")) + "/%"]
         else:
-            w.append("cwd = ?")
+            w.append("c.cwd = ?")
             p.append(dir)
     if since is not None:
-        w.append("ts >= ?")
+        w.append("c.ts >= ?")
         p.append(since)
     if until is not None:
-        w.append("ts < ?")
+        w.append("c.ts < ?")
         p.append(until)
     if failed:
-        w.append("exit_code IS NOT NULL AND exit_code != 0")
+        w.append("c.exit_code IS NOT NULL AND c.exit_code != 0")
+    if starred:
+        w.append("s.id IS NOT NULL")
     if before:
-        w.append("(ts < ? OR (ts = ? AND id < ?))")
+        w.append("(c.ts < ? OR (c.ts = ? AND c.id < ?))")
         p += [before[0], before[0], before[1]]
     return ("WHERE " + " AND ".join(w)) if w else "", p
 
 
 def select(db, flt, limit=0, before=None):
     w, p = build_where(before=before, **flt)
-    sql = f"SELECT id, ts, dur_ms, exit_code, cwd, cmd FROM commands {w} ORDER BY ts DESC, id DESC"
+    sql = f"SELECT {COLS} {FROM} {w} ORDER BY c.ts DESC, c.id DESC"
     if limit:
         sql += " LIMIT ?"
         p.append(limit)
     return db.execute(sql, p).fetchall()
+
+
+def is_running(r):
+    """A row with no result whose shell is still alive is a command that has not finished."""
+    if r["exit_code"] is not None or r["dur_ms"] is not None:
+        return False
+    pid, _, born = (r["session"] or "").partition("-")
+    if not (pid.isdigit() and born.isdigit()):
+        return False
+    try:
+        # A process started after the session id was made is a reused pid, not that shell.
+        return os.stat(f"/proc/{pid}").st_ctime <= int(born) + 5
+    except OSError:
+        return False
+
+
+# ---------- stars ----------
+
+def set_star(db, cmd, cwd, note=None):
+    cwd = cwd or ""
+    with db:
+        db.execute(
+            "INSERT OR IGNORE INTO stars(cmd, cwd, note, created) VALUES(?,?,?,?)",
+            (cmd, cwd, note or "", time.time()),
+        )
+        if note is not None:
+            db.execute("UPDATE stars SET note = ? WHERE cmd = ? AND cwd = ?", (note, cmd, cwd))
+    return db.execute("SELECT id FROM stars WHERE cmd = ? AND cwd = ?", (cmd, cwd)).fetchone()[0]
+
+
+def star_rows(db, words=""):
+    rows = db.execute(
+        "SELECT s.id, s.cmd, s.cwd, s.note, s.created, COUNT(c.id) runs, MAX(c.ts) last"
+        " FROM stars s LEFT JOIN commands c ON c.cmd = s.cmd AND IFNULL(c.cwd, '') = s.cwd"
+        " GROUP BY s.id ORDER BY IFNULL(MAX(c.ts), s.created) DESC"
+    ).fetchall()
+    words = words.lower().split()
+    return [
+        r for r in rows
+        if all(x in f"{r['note']} {r['cmd']} {r['cwd']}".lower() for x in words)
+    ]
+
+
+# ---------- ignore rules ----------
+
+def read_rules(path):
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return []
+    return [l for l in lines if l and not l.startswith("#")]
+
+
+def all_rules():
+    default = [] if os.environ.get("CMDLOG_DEFAULT_IGNORE") == "0" else read_rules(IGNORE_DEFAULT)
+    return default + read_rules(IGNORE_FILE)
+
+
+MATCHER = r"""
+n=$1; shift
+rules=("${@:1:n}")
+while IFS= read -r -d "" key && IFS= read -r -d "" cmd; do
+  lc=${cmd,,}
+  for p in "${rules[@]}"; do
+    if [[ $lc =~ $p ]]; then printf '%s\t%s\n' "$key" "$p"; break; fi
+  done
+done
+"""
+
+
+def ignored(cmds, rules=None):
+    """Return {index: rule} for the commands an ignore rule matches. Runs bash so the answer equals the hook's."""
+    rules = all_rules() if rules is None else rules
+    if not rules or not cmds:
+        return {}
+    feed = "".join(f"{i}\0{c}\0" for i, c in enumerate(cmds))
+    res = subprocess.run(
+        ["bash", "-c", MATCHER, "_", str(len(rules)), *rules],
+        input=feed.encode("utf-8", "replace"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    out = {}
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        key, _, rule = line.partition("\t")
+        if key.isdigit():
+            out[int(key)] = rule
+    return out
 
 
 # ---------- time and text helpers ----------
@@ -274,6 +391,7 @@ def print_rows(rows, a, show_dir=True):
     dirs = [short(r["cwd"], 32) for r in rows]
     dirw = max(map(len, dirs)) if show_dir else 0
     idw = len(str(max(r["id"] for r in rows))) if a.ids else 0
+    me = os.environ.get("CMDLOG_SESSION")
     day = None
     for r, d in zip(rows, dirs):
         t = dt.datetime.fromtimestamp(r["ts"])
@@ -286,21 +404,26 @@ def print_rows(rows, a, show_dir=True):
             tail += f"  exit {r['exit_code']}"
         if r["dur_ms"] and r["dur_ms"] >= 1000:
             tail += "  " + fmt_dur(r["dur_ms"])
+        # This very cmdlog call has no result yet either, so rows of the calling shell are skipped.
+        if r["session"] != me and is_running(r):
+            tail += "  running"
+        star = "★ " if r["star"] else ""
+        note = f"  # {r['note']}" if r["star"] and r["note"] else ""
         head = f"  {t:%H:%M}  "
         if a.ids:
             head += f"{r['id']:>{idw}}  "
-        used = len(head) + (dirw + 2 if show_dir else 0) + len(tail)
+        indent = len(head) + (dirw + 2 if show_dir else 0) + len(star)
         if a.full:
-            cmd = ("\n" + " " * (used - len(tail))).join(r["cmd"].splitlines())
+            cmd = ("\n" + " " * indent).join(r["cmd"].splitlines())
         else:
             cmd = one_line(r["cmd"])
-            room = max(width - used, 20)
+            room = max(width - indent - len(note) - len(tail), 20)
             if len(cmd) > room:
                 cmd = cmd[: room - 1] + "…"
         line = paint("2", head)
         if show_dir:
             line += paint("36", d.ljust(dirw)) + "  "
-        line += cmd + paint("31" if failed else "2", tail)
+        line += paint("33", star) + cmd + paint("33", note) + paint("31" if failed else "2", tail)
         print(line)
 
 
@@ -350,8 +473,8 @@ def cmd_dirs(a, db):
     words = flt.pop("q")
     w, p = build_where(**flt)
     rows = db.execute(
-        f"SELECT cwd, COUNT(*) n, MAX(ts) last FROM commands {w}"
-        " GROUP BY cwd ORDER BY last DESC", p
+        f"SELECT c.cwd cwd, COUNT(*) n, MAX(c.ts) last {FROM} {w}"
+        " GROUP BY c.cwd ORDER BY last DESC", p
     ).fetchall()
     words = words.lower().split()
     rows = [r for r in rows if r["cwd"] and all(x in r["cwd"].lower() for x in words)]
@@ -376,7 +499,7 @@ def cmd_dirs(a, db):
 def cmd_top(a, db):
     w, p = build_where(**filters(a))
     rows = db.execute(
-        f"SELECT cmd, COUNT(*) n FROM commands {w} GROUP BY cmd ORDER BY n DESC, MAX(ts) DESC LIMIT ?",
+        f"SELECT c.cmd cmd, COUNT(*) n {FROM} {w} GROUP BY c.cmd ORDER BY n DESC, MAX(c.ts) DESC LIMIT ?",
         p + [a.limit if a.limit is not None else 20],
     ).fetchall()
     width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else 10**6
@@ -387,25 +510,26 @@ def cmd_top(a, db):
         print(f"{r['n']:>6}  {cmd}")
 
 
-def fzf_lines(db, dir):
-    flt = dict(dir=dir, sub=True) if dir else {}
-    w, p = build_where(**flt)
+def fzf_lines(db, dir=None, starred=False):
+    w, p = build_where(dir=dir, sub=True, starred=starred)
     rows = db.execute(
-        f"SELECT MAX(id) id, MAX(ts) ts, cwd, cmd FROM commands {w}"
-        " GROUP BY cmd, cwd ORDER BY ts DESC LIMIT 20000", p
+        f"SELECT MAX(c.id) id, MAX(c.ts) ts, c.cwd cwd, c.cmd cmd, s.id star, s.note note {FROM} {w}"
+        " GROUP BY c.cmd, c.cwd ORDER BY ts DESC LIMIT 20000", p
     ).fetchall()
     out = []
     for r in rows:
         t = dt.datetime.fromtimestamp(r["ts"])
+        star = "\x1b[33m★\x1b[0m " if r["star"] else ""
+        note = f"  \x1b[33m# {r['note']}\x1b[0m" if r["star"] and r["note"] else ""
         out.append(
             f"{r['id']}\t\x1b[2m{t:%d %b %y %H:%M}\x1b[0m\t"
-            f"\x1b[36m{short(r['cwd'], 30):<30}\x1b[0m\t{one_line(r['cmd'])}"
+            f"\x1b[36m{short(r['cwd'], 30):<30}\x1b[0m\t{star}{one_line(r['cmd'])}{note}"
         )
     return out
 
 
 def cmd_fzf_feed(a, db):
-    sys.stdout.write("\n".join(fzf_lines(db, a.dir)) + "\n")
+    sys.stdout.write("\n".join(fzf_lines(db, a.dir, a.starred)) + "\n")
 
 
 def cmd_pick(a, db):
@@ -416,16 +540,17 @@ def cmd_pick(a, db):
     lines = [] if a.all else fzf_lines(db, here)
     prompt = "this folder> "
     if not lines:
-        lines, prompt = fzf_lines(db, None), "all folders> "
+        lines, prompt = fzf_lines(db), "all folders> "
     if not lines:
         sys.exit("cmdlog: nothing logged yet")
     res = subprocess.run(
         [
             "fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--tiebreak=index",
             "--height=60%", "--layout=reverse", "--no-multi", f"--prompt={prompt}",
-            "--header=enter puts it on the prompt   ctrl-a all folders   ctrl-o this folder",
+            "--header=enter puts it on the prompt   ctrl-a all folders   ctrl-o this folder   ctrl-s starred",
             f"--bind=ctrl-a:reload({me} _fzf)+change-prompt(all folders> )",
             f"--bind=ctrl-o:reload({me} _fzf --dir {shlex.quote(here)})+change-prompt(this folder> )",
+            f"--bind=ctrl-s:reload({me} _fzf --starred)+change-prompt(starred> )",
         ],
         input="\n".join(lines), stdout=subprocess.PIPE, text=True,
     )
@@ -438,11 +563,114 @@ def cmd_pick(a, db):
         print(row["cmd"])
 
 
+def cmd_star(a, db):
+    if a.id is not None:
+        row = db.execute("SELECT cmd, cwd FROM commands WHERE id = ?", (a.id,)).fetchone()
+        if not row:
+            sys.exit(f"cmdlog: no entry with id {a.id}. See ids with: cmdlog --ids")
+    else:
+        # Skips cmdlog calls, so "cmdlog star" right after a command stars that command.
+        last = (
+            "SELECT cmd, cwd FROM commands WHERE cmd NOT LIKE 'cmdlog%' AND session {} ?"
+            " ORDER BY ts DESC, id DESC LIMIT 1"
+        )
+        row = None
+        if os.environ.get("CMDLOG_SESSION"):
+            row = db.execute(last.format("="), (os.environ["CMDLOG_SESSION"],)).fetchone()
+        row = row or db.execute(last.format("!="), (IMPORT_SESSION,)).fetchone()
+        if not row:
+            sys.exit("cmdlog: nothing to star yet")
+    num = set_star(db, row["cmd"], row["cwd"], a.note)
+    print(f"Starred #{num}: {one_line(row['cmd'])}")
+    if a.note is None:
+        print("Add a note with -m 'what it is for' so you can search for it later.")
+
+
+def cmd_starred(a, db):
+    rows = star_rows(db, " ".join(a.words))
+    if not rows:
+        print("No starred commands. Star your last command with: cmdlog star -m 'what it is for'")
+        return
+    paint = Paint(sys.stdout)
+    width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else 10**6
+    dirs = [short(r["cwd"] or None, 32) for r in rows]
+    dirw = max(map(len, dirs))
+    numw = len(str(max(r["id"] for r in rows)))
+    for r, d in zip(rows, dirs):
+        head = f"  #{r['id']:<{numw}}  "
+        note = f"  # {r['note']}" if r["note"] else ""
+        cmd = one_line(r["cmd"])
+        room = max(width - len(head) - dirw - 2 - len(note), 20)
+        if len(cmd) > room and not a.full:
+            cmd = cmd[: room - 1] + "…"
+        print(paint("33", head) + paint("36", d.ljust(dirw)) + "  " + cmd + paint("33", note))
+
+
+def cmd_unstar(a, db):
+    with db:
+        db.executemany("DELETE FROM stars WHERE id = ?", [(i,) for i in a.star])
+    print(f"Removed {db.total_changes} stars. The commands stay in the log.")
+
+
+def cmd_ignore(a, db):
+    if a.action is None:
+        default = [] if os.environ.get("CMDLOG_DEFAULT_IGNORE") == "0" else read_rules(IGNORE_DEFAULT)
+        mine = read_rules(IGNORE_FILE)
+        print(f"Built in rules ({IGNORE_DEFAULT}):")
+        print("\n".join(f"  {r}" for r in default) or "  off (CMDLOG_DEFAULT_IGNORE=0)")
+        print(f"\nYour rules ({IGNORE_FILE}):")
+        print("\n".join(f"  {r}" for r in mine) or "  none yet. Add one with: cmdlog ignore add 'pattern'")
+        print("\nA command that matches any rule is never logged. Check one with: cmdlog ignore test 'some command'")
+        return
+    if a.action == "scan":
+        rows = db.execute(f"SELECT {COLS} {FROM} ORDER BY c.ts, c.id").fetchall()
+        hit = ignored([r["cmd"] for r in rows])
+        rows = [r for i, r in enumerate(rows) if i in hit]
+        if not rows:
+            print("No logged command matches an ignore rule.")
+            return
+        a.ids, a.full = True, False
+        print_rows(rows, a)
+        print(f"\n{len(rows)} logged commands match an ignore rule.")
+        if not a.delete:
+            print("Delete them from the log with: cmdlog ignore scan --delete")
+            return
+        if not a.yes and input("Delete them from the log? [y/N] ").lower() != "y":
+            print("Nothing deleted.")
+            return
+        with db:
+            db.executemany("DELETE FROM commands WHERE id = ?", [(r["id"],) for r in rows])
+        print(f"Deleted {len(rows)} entries.")
+        return
+    if not a.value:
+        sys.exit(f"cmdlog: ignore {a.action} needs a value, in quotes")
+    if a.action == "test":
+        hit = ignored([a.value])
+        if hit:
+            print(f"Not logged. It matches: {hit[0]}")
+        else:
+            print("Logged. No rule matches it.")
+        return
+    if a.value != a.value.lower():
+        sys.exit("cmdlog: write the pattern in lowercase. Commands are lowercased before matching.")
+    valid = subprocess.run(
+        ["bash", "-c", '[[ x =~ $1 ]]; (( $? != 2 ))', "_", a.value], stderr=subprocess.DEVNULL
+    ).returncode == 0
+    if not valid:
+        sys.exit("cmdlog: that is not a valid regex (POSIX ERE)")
+    if a.value in all_rules():
+        print("That rule already exists.")
+        return
+    IGNORE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(IGNORE_FILE, "a") as f:
+        f.write(a.value + "\n")
+    print(f"Added to {IGNORE_FILE}. It applies from your next command.")
+
+
 def cmd_forget(a, db):
     if a.match:
         rows = db.execute(
-            "SELECT id, ts, dur_ms, exit_code, cwd, cmd FROM commands"
-            " WHERE cmd LIKE ? ESCAPE '\\' ORDER BY ts",
+            f"SELECT {COLS} {FROM} WHERE c.cmd LIKE ? ESCAPE '\\' ORDER BY c.ts",
             (f"%{esc_like(a.match)}%",),
         ).fetchall()
         if not rows:
@@ -475,6 +703,7 @@ def cmd_stats(a, db):
     print(f"today      {today}")
     print(f"folders    {ndirs}")
     print(f"failed     {failed or 0}")
+    print(f"starred    {db.execute('SELECT COUNT(*) FROM stars').fetchone()[0]}")
     if first:
         print(f"since      {dt.datetime.fromtimestamp(first):%d %b %Y}")
     print(f"database   {DB}")
@@ -569,6 +798,12 @@ def cmd_serve(a, db):
             until=num(q, "until") if with_time else None,
         )
 
+    def row_json(r):
+        d = dict(r)
+        d["running"] = is_running(r)
+        del d["session"]
+        return d
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -618,10 +853,10 @@ def cmd_serve(a, db):
                     limit = min(int(num(q, "limit") or 300), 2000)
                     rows = select(con, flt, limit + 1, before)
                     w, p = build_where(**flt)
-                    total = con.execute(f"SELECT COUNT(*) FROM commands {w}", p).fetchone()[0]
+                    total = con.execute(f"SELECT COUNT(*) {FROM} {w}", p).fetchone()[0]
                     logged = con.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
                     return self.reply({
-                        "rows": [dict(r) for r in rows[:limit]],
+                        "rows": [row_json(r) for r in rows[:limit]],
                         "more": len(rows) > limit,
                         "total": total, "logged": logged, "home": HOME,
                     })
@@ -631,13 +866,15 @@ def cmd_serve(a, db):
                         " GROUP BY cwd ORDER BY last DESC LIMIT 2000"
                     ).fetchall()
                     return self.reply([dict(r) for r in rows])
+                if u.path == "/api/stars":
+                    return self.reply([dict(r) for r in star_rows(con)])
                 if u.path == "/api/days":
                     span = min(int(num(q, "span") or 42), 400)
                     flt = web_filters(q, with_time=False)
                     flt["since"] = (midnight() - dt.timedelta(days=span - 1)).timestamp()
                     w, p = build_where(**flt)
                     rows = con.execute(
-                        f"SELECT date(ts, 'unixepoch', 'localtime') day, COUNT(*) n FROM commands {w}"
+                        f"SELECT date(c.ts, 'unixepoch', 'localtime') day, COUNT(*) n {FROM} {w}"
                         " GROUP BY day", p
                     ).fetchall()
                     return self.reply({"span": span, "days": {r["day"]: r["n"] for r in rows}})
@@ -654,18 +891,39 @@ def cmd_serve(a, db):
                 return self.reply({"error": "forbidden"}, code=403)
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-                ids = [int(i) for i in body["ids"]]
-            except (ValueError, KeyError, TypeError):
+            except ValueError:
                 return self.reply({"error": "bad request"}, code=400)
-            if urlparse(self.path).path != "/api/delete":
-                return self.reply({"error": "not found"}, code=404)
+            path = urlparse(self.path).path
             con = connect()
             try:
-                with con:
-                    con.executemany("DELETE FROM commands WHERE id = ?", [(i,) for i in ids])
-                self.reply({"deleted": con.total_changes})
+                if path == "/api/delete":
+                    ids = [int(i) for i in body["ids"]]
+                    with con:
+                        con.executemany("DELETE FROM commands WHERE id = ?", [(i,) for i in ids])
+                    return self.reply({"deleted": len(ids)})
+                if path == "/api/star":
+                    note = body.get("note")
+                    if note is not None:
+                        note = str(note).strip()[:500]
+                    if "star" in body:
+                        with con:
+                            con.execute("UPDATE stars SET note = ? WHERE id = ?", (note or "", int(body["star"])))
+                        return self.reply({"star": int(body["star"])})
+                    row = con.execute(
+                        "SELECT cmd, cwd FROM commands WHERE id = ?", (int(body["entry"]),)
+                    ).fetchone()
+                    if not row:
+                        return self.reply({"error": "not found"}, code=404)
+                    return self.reply({"star": set_star(con, row["cmd"], row["cwd"], note)})
+                if path == "/api/unstar":
+                    with con:
+                        con.execute("DELETE FROM stars WHERE id = ?", (int(body["star"]),))
+                    return self.reply({"ok": True})
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return self.reply({"error": "bad request"}, code=400)
             finally:
                 con.close()
+            self.reply({"error": "not found"}, code=404)
 
     def stop_when_idle():
         while True:
@@ -721,6 +979,19 @@ def main():
     add("s", cmd_list, "search command text and folder", aliases=["search"]).add_argument("words", nargs="*")
     add("dirs", cmd_dirs, "folders you worked in, latest first").add_argument("words", nargs="*")
     add("top", cmd_top, "commands you run most")
+    p = add("star", cmd_star, "star a command so you find it again, -m adds a note", parents=())
+    p.add_argument("id", nargs="?", type=int, help="entry id from --ids (default: your last command)")
+    p.add_argument("-m", "--note", help="what this command is for")
+    p = add("starred", cmd_starred, "your starred commands", parents=())
+    p.add_argument("words", nargs="*")
+    p.add_argument("--full", action="store_true", help="do not cut long commands")
+    add("unstar", cmd_unstar, "remove a star by its number from 'cmdlog starred'", parents=()).add_argument(
+        "star", nargs="+", type=int)
+    p = add("ignore", cmd_ignore, "rules for commands that must never be logged", parents=())
+    p.add_argument("action", nargs="?", choices=["add", "test", "scan"])
+    p.add_argument("value", nargs="?", help="a regex for add, a command for test")
+    p.add_argument("--delete", action="store_true", help="with scan: delete the matching entries")
+    p.add_argument("-y", "--yes", action="store_true", help="do not ask")
     add("pick", cmd_pick, "choose a command with fzf (Alt+H in the shell)", parents=()).add_argument(
         "-a", "--all", action="store_true", help="start with all folders")
     p = add("ui", cmd_ui, "open the browser view", parents=())
@@ -734,7 +1005,9 @@ def main():
     add("import-history", cmd_import, "load old commands from ~/.bash_history", parents=()).add_argument(
         "file", nargs="?")
     add("serve", cmd_serve, parents=())
-    add("_fzf", cmd_fzf_feed, parents=()).add_argument("--dir")
+    p = add("_fzf", cmd_fzf_feed, parents=())
+    p.add_argument("--dir")
+    p.add_argument("--starred", action="store_true")
 
     argv = sys.argv[1:]
     known = set(sub.choices)

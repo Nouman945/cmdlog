@@ -17,6 +17,8 @@
   --accent-soft: #dfe9f8;
   --fail: #b3261e;
   --fail-soft: #fbe6e3;
+  --star: #8a6100;
+  --star-soft: #f6ecd0;
   --rail-l: 0.6;
   --rail-c: 0.14;
   --ui: "Ubuntu", "Cantarell", system-ui, sans-serif;
@@ -34,6 +36,8 @@
     --accent-soft: #1d2c44;
     --fail: #ff8f80;
     --fail-soft: #3a1f1d;
+    --star: #f0c35a;
+    --star-soft: #3a3018;
     --rail-l: 0.74;
     --rail-c: 0.13;
   }
@@ -184,6 +188,16 @@ main { min-width: 0; padding: 18px 28px 80px; max-width: 1180px; }
 .row:hover .acts, .row:focus-within .acts { display: flex; }
 .badge { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .badge.fail { color: var(--fail); background: var(--fail-soft); border-radius: 4px; padding: 1px 6px; font-weight: 500; }
+.badge.run { color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 1px 6px; font-weight: 500; }
+.badge.star { color: var(--star); font-size: 16px; line-height: 1; }
+.body { min-width: 0; }
+.note { margin: -3px 0 7px; color: var(--star); font-size: 13.5px; }
+.star-note { margin: 8px 0 0; font-size: 16px; font-weight: 500; }
+.star-row > .badge.star { padding-top: 10px; }
+.editor { display: flex; gap: 6px; align-items: center; margin: 0 0 8px; }
+.editor .field { padding: 4px 9px; font-size: 14px; max-width: 460px; }
+#starred[aria-pressed="true"] { background: var(--star-soft); border-color: var(--star); color: var(--star); }
+body.stars-mode .strip-wrap, body.stars-mode #ranges, body.stars-mode #failed { display: none; }
 .act { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 1px 8px; font-size: 13px; }
 .act:hover { border-color: var(--accent); color: var(--accent); }
 .act.sure { border-color: var(--fail); color: var(--fail); }
@@ -235,6 +249,7 @@ main { min-width: 0; padding: 18px 28px 80px; max-width: 1180px; }
       <button data-range="all">All</button>
     </div>
     <button class="toggle" id="failed" aria-pressed="false">Failed only</button>
+    <button class="toggle" id="starred" aria-pressed="false">Starred</button>
   </div>
 
   <div class="strip-wrap">
@@ -259,8 +274,9 @@ const el = (tag, cls, text) => {
   return n;
 };
 
-const state = { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false };
+const state = { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false, starred: false };
 let home = "";
+let lastData = null;
 let rows = [];
 let more = false;
 let loadSeq = 0;
@@ -339,6 +355,9 @@ async function api(path) {
 }
 
 async function load(append = false) {
+  document.body.classList.toggle("stars-mode", state.starred);
+  $("starred").setAttribute("aria-pressed", state.starred);
+  if (state.starred) return loadStars();
   const seq = ++loadSeq;
   const p = params();
   if (append && rows.length) {
@@ -357,6 +376,7 @@ async function load(append = false) {
   home = data.home;
   rows = append ? rows.concat(data.rows) : data.rows;
   more = data.more;
+  lastData = data;
   renderList(data);
   renderChips(data.total);
   if (!append) { loadDays(); loadDirs(); }
@@ -386,6 +406,7 @@ function renderDirs() {
     path.append(el("bdi", null, label));
     b.append(dot, path, el("span", "when", ago(d.last)));
     b.onclick = () => {
+      state.starred = false;
       if (on) { state.dir = null; state.nodir = false; }
       else if (d.cwd) { state.dir = d.cwd; state.nodir = false; }
       else { state.dir = null; state.nodir = true; }
@@ -512,23 +533,87 @@ function renderList(data) {
   closeVisit();
 }
 
+function post(path, body) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Cmdlog": "1" },
+    body: JSON.stringify(body),
+  });
+}
+function noteEditor(current, saveLabel, onSave) {
+  const form = el("form", "editor");
+  const input = el("input", "field");
+  input.type = "text";
+  input.maxLength = 500;
+  input.value = current || "";
+  input.placeholder = "What is this command for? (optional)";
+  input.setAttribute("aria-label", "Note for this command");
+  const save = el("button", "act", saveLabel);
+  save.type = "submit";
+  const cancel = el("button", "act", "Cancel");
+  cancel.type = "button";
+  cancel.onclick = () => form.remove();
+  form.onsubmit = (e) => { e.preventDefault(); onSave(input.value.trim()); };
+  form.addEventListener("keydown", (e) => { if (e.key === "Escape") form.remove(); });
+  form.append(input, save, cancel);
+  setTimeout(() => input.focus());
+  return form;
+}
+// A star belongs to a command in a folder, so every row with the same pair changes together.
+function markStar(r, star, note) {
+  for (const x of rows) if (x.cmd === r.cmd && x.cwd === r.cwd) { x.star = star; x.note = note; }
+  if (lastData) renderList(lastData);
+}
+function cdButton(cwd, cmd) {
+  const b = el("button", "act", "Copy with cd");
+  b.title = "Copy as: cd <folder> && <command>";
+  b.onclick = () => copy(`cd ${quote(cwd)} && ${cmd}`, "Copied with cd");
+  return b;
+}
+
 function rowNode(r) {
   const row = el("div", "row");
   const t = el("time", null, clock(r.ts));
   t.title = new Date(r.ts * 1000).toLocaleString();
+  const body = el("div", "body");
   const cmd = el("button", "cmd", r.cmd);
   cmd.title = "Copy this command";
   cmd.onclick = () => copy(r.cmd, "Copied");
+  body.append(cmd);
+  if (r.star && r.note) body.append(el("p", "note", r.note));
   const side = el("div", "side");
+  if (r.star) {
+    const mark = el("span", "badge star", "★");
+    mark.title = "Starred";
+    side.append(mark);
+  }
+  if (r.running) side.append(el("span", "badge run", "running"));
   if (r.exit_code != null && r.exit_code !== 0) side.append(el("span", "badge fail", `exit ${r.exit_code}`));
   if (r.dur_ms >= 1000) side.append(el("span", "badge", duration(r.dur_ms)));
   const acts = el("div", "acts");
-  if (r.cwd) {
-    const withCd = el("button", "act", "Copy with cd");
-    withCd.title = "Copy as: cd <folder> && <command>";
-    withCd.onclick = () => copy(`cd ${quote(r.cwd)} && ${r.cmd}`, "Copied with cd");
-    acts.append(withCd);
+  const star = el("button", "act", r.star ? "Edit note" : "Star");
+  star.onclick = () => {
+    if (body.querySelector(".editor")) return;
+    body.append(noteEditor(r.note, r.star ? "Save note" : "Save star", async (note) => {
+      const res = await post("/api/star", r.star ? { star: r.star, note } : { entry: r.id, note });
+      if (!res.ok) return toast("Could not save");
+      const data = await res.json();
+      toast(r.star ? "Note saved" : "Starred");
+      markStar(r, data.star, note);
+    }));
+  };
+  acts.append(star);
+  if (r.star) {
+    const un = el("button", "act", "Unstar");
+    un.onclick = async () => {
+      const res = await post("/api/unstar", { star: r.star });
+      if (!res.ok) return toast("Could not remove the star");
+      toast("Star removed");
+      markStar(r, null, null);
+    };
+    acts.append(un);
   }
+  if (r.cwd) acts.append(cdButton(r.cwd, r.cmd));
   const del = el("button", "act", "Delete");
   del.onclick = async () => {
     if (!del.classList.contains("sure")) {
@@ -537,17 +622,95 @@ function rowNode(r) {
       setTimeout(() => { del.classList.remove("sure"); del.textContent = "Delete"; }, 3500);
       return;
     }
-    const res = await fetch("/api/delete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Cmdlog": "1" },
-      body: JSON.stringify({ ids: [r.id] }),
-    });
+    const res = await post("/api/delete", { ids: [r.id] });
     if (res.ok) { toast("Deleted"); load(); } else toast("Could not delete");
   };
   acts.append(del);
   side.append(acts);
-  row.append(t, cmd, side);
+  row.append(t, body, side);
   return row;
+}
+
+async function loadStars() {
+  const seq = ++loadSeq;
+  let stars;
+  try {
+    stars = await api("/api/stars");
+  } catch {
+    if (seq === loadSeq) showStopped();
+    return;
+  }
+  if (seq !== loadSeq) return;
+  if (!home) {
+    try { home = (await api("/api/commands?limit=1")).home; loadDirs(); } catch {}
+  }
+  const want = state.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  stars = stars.filter((s) => want.every((w) => `${s.note} ${s.cmd} ${s.cwd}`.toLowerCase().includes(w)));
+  const list = $("list");
+  list.textContent = "";
+  $("more").hidden = true;
+  const chips = $("chips");
+  chips.textContent = "";
+  chips.append(el("span", "count", `${stars.length} starred ${stars.length === 1 ? "command" : "commands"}`));
+  if (!stars.length) {
+    const box = el("div", "empty");
+    if (want.length) {
+      box.append(el("p", null, "No starred command matches this search."));
+    } else {
+      box.append(el("p", null, "No starred commands yet."));
+      const p = el("p");
+      p.append("Point at a command in the log and choose Star. In the terminal, ", el("code", null, "cmdlog star -m 'what it is for'"), " stars the command you just ran.");
+      box.append(p);
+    }
+    list.append(box);
+    return;
+  }
+  for (const s of stars) list.append(starNode(s));
+}
+
+function starNode(s) {
+  const cwd = s.cwd || null;
+  const box = el("section", "visit");
+  box.style.setProperty("--hue", hue(cwd));
+  const head = el("div", "visit-head");
+  let used = "not in the log any more";
+  if (s.runs) {
+    const today = isoDay(new Date(s.last * 1000)) === isoDay(new Date());
+    used = `${s.runs} ${s.runs === 1 ? "run" : "runs"}, last ${today ? "today " + clock(s.last) : ago(s.last)}`;
+  }
+  head.append(el("span", "where", shortPath(cwd)), el("span", "span", used));
+  const row = el("div", "row star-row");
+  const body = el("div", "body");
+  if (s.note) body.append(el("p", "star-note", s.note));
+  const cmd = el("button", "cmd", s.cmd);
+  cmd.title = "Copy this command";
+  cmd.onclick = () => copy(s.cmd, "Copied");
+  body.append(cmd);
+  const side = el("div", "side");
+  const acts = el("div", "acts");
+  const edit = el("button", "act", s.note ? "Edit note" : "Add note");
+  edit.onclick = () => {
+    if (body.querySelector(".editor")) return;
+    body.append(noteEditor(s.note, "Save note", async (note) => {
+      const res = await post("/api/star", { star: s.id, note });
+      if (!res.ok) return toast("Could not save");
+      toast("Note saved");
+      loadStars();
+    }));
+  };
+  const un = el("button", "act", "Unstar");
+  un.onclick = async () => {
+    const res = await post("/api/unstar", { star: s.id });
+    if (!res.ok) return toast("Could not remove the star");
+    toast("Star removed");
+    loadStars();
+  };
+  if (cwd) acts.append(cdButton(cwd, s.cmd));
+  acts.append(edit, un);
+  side.append(acts);
+  row.append(el("span", "badge star", "★"), body, side);
+  box.append(head, row);
+  return box;
 }
 
 const quote = (s) => /^[\w@%+=:,./-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'";
@@ -575,7 +738,7 @@ function showStopped() {
   $("more").hidden = true;
 }
 function clearAll() {
-  Object.assign(state, { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false });
+  Object.assign(state, { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false, starred: false });
   $("q").value = "";
   load();
 }
@@ -594,6 +757,7 @@ $("ranges").addEventListener("click", (e) => {
   load();
 });
 $("failed").onclick = () => { state.failed = !state.failed; load(); };
+$("starred").onclick = () => { state.starred = !state.starred; scrollTo({ top: 0 }); load(); };
 $("more").onclick = () => load(true);
 new IntersectionObserver((entries) => {
   if (entries[0].isIntersecting && more) load(true);
@@ -603,10 +767,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/" && !inField) { e.preventDefault(); $("q").focus(); $("q").select(); }
   if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; state.q = ""; load(); }
 });
-addEventListener("focus", () => { if (scrollY < 200) load(); });
+addEventListener("focus", () => { if (scrollY < 200 && !document.querySelector(".editor")) load(); });
 // Keeps the viewer alive while this page is open. It stops by itself 15 minutes after the last page closes.
 setInterval(() => fetch("/api/ping").catch(() => {}), 60000);
 
+if (location.hash === "#starred") state.starred = true;
 load();
 </script>
 </body>

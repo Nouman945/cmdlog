@@ -18,6 +18,9 @@ Plain `~/.bash_history` forgets the folder and loses commands when two terminals
 
 - **Working directory for every command.** See what you ran in a project folder, even months later.
 - **Timestamps, duration and exit code.** Filter to failed commands only.
+- **Logged when the command starts.** A dev server or a long job is in the log while it still runs, and stays there if you close the terminal.
+- **Stars and notes.** Star a command, write what it is for ("deploy to staging") and find it by that note later.
+- **Ignore rules for secrets.** Commands with passwords, tokens or API keys are never written to the log.
 - **Search** command text and folder names with plain words.
 - **Fuzzy picker on Alt+H** (needs [fzf](https://github.com/junegunn/fzf)). Pick an old command for the current folder and it lands on your prompt.
 - **Local web UI.** Commands grouped by day and by folder, a 6 week activity strip, click to copy, "copy with cd".
@@ -48,6 +51,9 @@ cmdlog today           also: yesterday, week
 cmdlog docker build    search command text and folder names
 cmdlog dirs            folders you worked in, latest first
 cmdlog top             commands you run most
+cmdlog star -m NOTE    star the command you just ran, with a note
+cmdlog starred         your starred commands
+cmdlog ignore          rules for commands that are never logged
 cmdlog pick            fuzzy picker (same as Alt+H)
 cmdlog ui              open the web UI
 cmdlog stats           totals and where the data lives
@@ -85,9 +91,30 @@ Filters work on every list:
 | `--full` | do not cut long commands |
 | `--ids` | show entry ids, used by `cmdlog forget` |
 
+### Stars and notes
+
+Search only helps when you remember a word from the command. A note lets you find it by what it does.
+
+```
+$ helm upgrade api ./chart -n staging --wait
+$ cmdlog star -m "deploy the API to staging"
+Starred #1: helm upgrade api ./chart -n staging --wait
+
+$ cmdlog starred
+  #1  ~/code/infra  helm upgrade api ./chart -n staging --wait  # deploy the API to staging
+
+$ cmdlog deploy staging      # search also reads the notes
+```
+
+- `cmdlog star` with no id stars the last command of this terminal. `cmdlog star ID` stars any entry, ids come from `cmdlog --ids`.
+- A star belongs to the command and its folder, so every later run of it shows the star too.
+- `cmdlog unstar N` removes star number N. The commands stay in the log.
+
+<img src="docs/screenshot-starred.png" alt="cmdlog starred commands view with notes, folder, run count and last run time">
+
 ### Alt+H picker
 
-Press **Alt+H** at the prompt. It lists the commands you ran in the current folder and its subfolders. Enter puts the chosen one on your prompt so you can edit it before running. Ctrl+A switches to all folders, Ctrl+O switches back.
+Press **Alt+H** at the prompt. It lists the commands you ran in the current folder and its subfolders. Enter puts the chosen one on your prompt so you can edit it before running. Ctrl+A switches to all folders, Ctrl+O switches back, Ctrl+S shows only starred commands.
 
 To use another key, set `CMDLOG_KEY` before the hook line in `~/.bashrc`, for example `CMDLOG_KEY='\C-g'`.
 
@@ -98,13 +125,28 @@ To use another key, set `CMDLOG_KEY` before the hook line in `~/.bashrc`, for ex
 ## Privacy
 
 - The log is a local SQLite file at `~/.local/share/cmdlog/cmdlog.db`, readable only by you.
-- A command typed with a **leading space is not logged**. Use that for anything with a password or token.
+- **Ignore rules** keep secrets out. A command that matches a rule is never written, not even to the spool file. The built in rules in [`ignore.default`](ignore.default) cover `password=...`, `--token ...`, `Authorization: Bearer ...`, `user:password@host` URLs, GitHub, GitLab, OpenAI, Hugging Face, Slack and AWS token shapes, `sshpass -p`, `mysql -pSECRET` and `curl -u user:pass`.
+- A command typed with a **leading space is not logged** either.
 - Remove an entry with `cmdlog --ids` then `cmdlog forget ID`, or `cmdlog forget --match TEXT`. The web UI has a delete button on each row.
 - The web UI rejects requests that do not come from its own localhost page.
 
+### Ignore rules
+
+```
+cmdlog ignore                          show the built in rules and yours
+cmdlog ignore add 'vault (read|write)' add a rule (POSIX regex, lowercase)
+cmdlog ignore test 'some command'      would this command be logged?
+cmdlog ignore scan                     list logged commands that match a rule
+cmdlog ignore scan --delete            and delete them from the log
+```
+
+Your rules live in `~/.config/cmdlog/ignore`, one regex per line. A new rule applies from your next command. Values that are a variable, like `TOKEN=$MY_TOKEN`, are still logged because they hold no secret. Set `CMDLOG_DEFAULT_IGNORE=0` before the hook line to turn the built in rules off.
+
+The rules match common shapes, not every possible secret. For anything unusual, add a rule or type a leading space.
+
 ## How it works
 
-1. `hook.bash` is sourced from `~/.bashrc`. `PS0` stores the start time right before a command runs. `PROMPT_COMMAND` then appends one record to `~/.local/share/cmdlog/spool.log`.
+1. `hook.bash` is sourced from `~/.bashrc`. `PS0` appends a start record to `~/.local/share/cmdlog/spool.log` right before a command runs. `PROMPT_COMMAND` appends the end record with the duration and exit code.
 2. `cmdlog` moves the spool into SQLite whenever it runs.
 3. `cmdlog ui` serves `ui.html` with Python's built in HTTP server.
 
@@ -119,7 +161,7 @@ Bash does not save that. Install cmdlog, then use `cmdlog here` inside the folde
 Only if you set `HISTTIMEFORMAT`, and never the folder, duration or exit code. cmdlog saves all four for every command.
 
 **Does it slow down my prompt?**
-The hook took about 1 ms per prompt in my test. It runs one subshell and no external program.
+The hook took about 4 ms per command in my test. It uses bash builtins and subshells only, no external program.
 
 **Is my shell history sent anywhere?**
 No. There is no network code apart from the localhost viewer.
@@ -127,8 +169,11 @@ No. There is no network code apart from the localhost viewer.
 **Does it work with zsh or fish?**
 Not yet. It needs bash 5 or newer. macOS is not tested.
 
+**What happens when I close the terminal while a command runs?**
+The command is already in the log, because it is written when it starts. It just has no duration or exit code. While it runs, lists show it as `running`.
+
 **What is not logged?**
-Commands typed with a leading space, and commands you run on a remote machine after `ssh` (only the `ssh` itself is logged). Old commands imported from `~/.bash_history` have a time only if `HISTTIMEFORMAT` was set, and never a folder.
+Commands that match an ignore rule, commands typed with a leading space, and commands you run on a remote machine after `ssh` (only the `ssh` itself is logged). Old commands imported from `~/.bash_history` have a time only if `HISTTIMEFORMAT` was set, and never a folder.
 
 **How is this different from Atuin, McFly or hstr?**
 [Atuin](https://github.com/atuinsh/atuin) does more, like syncing history between machines and supporting zsh and fish. cmdlog is the small option: no binary to install, no sync, and a browser view that groups your history by folder. If you only want better Ctrl+R, [McFly](https://github.com/cantino/mcfly) and [hstr](https://github.com/dvorka/hstr) are good choices.

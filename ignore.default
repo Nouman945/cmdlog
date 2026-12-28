@@ -1,0 +1,25 @@
+# Commands that match any line here are never logged.
+# One regex per line (POSIX ERE, the kind bash uses in [[ =~ ]]).
+# The command is lowercased before matching, so write patterns in lowercase.
+# Add your own in ~/.config/cmdlog/ignore, or with: cmdlog ignore add 'pattern'
+
+# name=value secrets, unless the value is a variable like $TOKEN
+(password|passwd|secret|token|api[_-]?key|access[_-]?key)=["']?[^[:space:]$"']
+# --password VALUE and friends
+--(password|passwd|pass|token|secret|api-key)[[:space:]]+["']?[^[:space:]$"'-]
+# Authorization headers
+authorization:[[:space:]]*(bearer|basic|token)[[:space:]]+[^[:space:]$"']
+# user:password@host in a URL
+://[^/[:space:]:@]+:[^/[:space:]@$]+@
+# well known token shapes: GitHub, GitLab, OpenAI and Anthropic style, Hugging Face, Slack, AWS
+(ghp|gho|ghs|ghu)_[a-z0-9]{30,}
+github_pat_[a-z0-9_]{30,}
+glpat-[a-z0-9_-]{16,}
+sk-[a-z0-9_-]{24,}
+hf_[a-z0-9]{30,}
+xox[abprs]-[a-z0-9-]{10,}
+akia[a-z0-9]{16}
+# passwords given on the command line
+sshpass[[:space:]]+-p
+(mysql|mysqldump|mariadb)[[:space:]].*[[:space:]]-p[^[:space:]]
+curl[[:space:]].*[[:space:]](-u|--user)[[:space:]]+[^[:space:]:]+:[^[:space:]$]
