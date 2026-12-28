@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command Log</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2317212b'/%3E%3Cpath d='M16 22l12 10-12 10' fill='none' stroke='%237fb0ff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M34 44h14' stroke='%23e3e9ef' stroke-width='6' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #edf0f3;
+  --panel: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #17212b;
+  --muted: #5b6875;
+  --line: #d4dae1;
+  --accent: #1c5bb8;
+  --accent-soft: #dfe9f8;
+  --fail: #b3261e;
+  --fail-soft: #fbe6e3;
+  --rail-l: 0.6;
+  --rail-c: 0.14;
+  --ui: "Ubuntu", "Cantarell", system-ui, sans-serif;
+  --mono: "Ubuntu Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1419;
+    --panel: #141a21;
+    --surface: #19212a;
+    --ink: #e2e8ee;
+    --muted: #8d9aa8;
+    --line: #283340;
+    --accent: #7fb0ff;
+    --accent-soft: #1d2c44;
+    --fail: #ff8f80;
+    --fail-soft: #3a1f1d;
+    --rail-l: 0.74;
+    --rail-c: 0.13;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.45 var(--ui);
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* folders */
+.folders {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  position: sticky;
+  top: 0;
+}
+.folders header { padding: 18px 16px 10px; }
+.folders h1 { font-size: 19px; font-weight: 500; margin: 0 0 2px; letter-spacing: -0.01em; }
+.folders .sum { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+.field {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+.field::placeholder { color: var(--muted); }
+.folder-list { list-style: none; margin: 0; padding: 0 8px 16px; overflow-y: auto; flex: 1; }
+.folder {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+.folder:hover { background: var(--surface); }
+.folder[aria-pressed="true"] { background: var(--accent-soft); }
+.dot { width: 10px; height: 10px; border-radius: 3px; background: oklch(var(--rail-l) var(--rail-c) var(--hue, 250)); }
+.folder .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: var(--mono); font-size: 14px; }
+.folder .path bdi { direction: ltr; }
+.folder .when { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* main */
+main { min-width: 0; padding: 18px 28px 80px; max-width: 1180px; }
+.bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.bar .field { flex: 1 1 320px; font-size: 16px; padding: 9px 12px; }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: var(--surface); }
+.seg button { background: none; border: 0; border-left: 1px solid var(--line); padding: 8px 12px; }
+.seg button:first-child { border-left: 0; }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.toggle {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 8px 12px;
+}
+.toggle[aria-pressed="true"] { background: var(--fail-soft); border-color: var(--fail); color: var(--fail); font-weight: 500; }
+
+.strip-wrap { margin: 16px 0 6px; }
+.strip { display: flex; align-items: flex-end; gap: 3px; height: 54px; }
+.strip button {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 3px;
+}
+.strip i { display: block; width: 100%; border-radius: 2px 2px 0 0; background: var(--line); min-height: 2px; }
+.strip button.has i { background: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+.strip button:hover i { background: var(--accent); }
+.strip button[aria-pressed="true"] i { background: var(--accent); }
+.strip button.weekstart { margin-left: 5px; }
+.strip-ends { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; margin-top: 4px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 34px; margin: 10px 0 4px; color: var(--muted); font-size: 14px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: var(--accent-soft); color: var(--ink);
+  border: 0; border-radius: 6px; padding: 4px 6px 4px 10px;
+}
+.chip code { font-family: var(--mono); }
+.chip .x { background: none; border: 0; padding: 0 4px; font-size: 16px; line-height: 1; color: var(--muted); border-radius: 4px; }
+.chip .x:hover { color: var(--ink); }
+.check { display: inline-flex; gap: 6px; align-items: center; color: var(--ink); }
+.count { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+.day { font-size: 21px; font-weight: 500; letter-spacing: -0.015em; margin: 30px 0 10px; }
+.day small { color: var(--muted); font-size: 14px; font-weight: 400; margin-left: 10px; }
+
+/* one visit = commands run back to back in the same folder */
+.visit {
+  background: var(--surface);
+  border-radius: 8px;
+  border-left: 4px solid oklch(var(--rail-l) var(--rail-c) var(--hue, 250));
+  margin: 0 0 10px;
+  overflow: hidden;
+}
+.visit-head {
+  display: flex; align-items: baseline; gap: 12px;
+  width: 100%; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid var(--line);
+  padding: 7px 14px;
+}
+.visit-head:hover .where { text-decoration: underline; }
+.visit-head .where { font-family: var(--mono); font-size: 15px; font-weight: 700; overflow-wrap: anywhere; color: oklch(calc(var(--rail-l) - 0.14) var(--rail-c) var(--hue, 250)); }
+@media (prefers-color-scheme: dark) { .visit-head .where { color: oklch(calc(var(--rail-l) + 0.08) var(--rail-c) var(--hue, 250)); } }
+.visit-head .span { color: var(--muted); font-size: 13px; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 0 14px;
+  position: relative;
+}
+.row + .row { border-top: 1px solid color-mix(in oklab, var(--line) 50%, transparent); }
+.row:hover, .row:focus-within { background: color-mix(in oklab, var(--accent-soft) 45%, transparent); }
+.row time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 8px; }
+.cmd {
+  background: none; border: 0; text-align: left; width: 100%;
+  font-family: var(--mono); font-size: 15.5px; line-height: 1.4;
+  padding: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 11.5em; overflow: auto;
+}
+.side { display: flex; gap: 6px; align-items: center; padding-top: 6px; white-space: nowrap; position: relative; min-height: 30px; }
+.acts { position: absolute; right: 100%; top: 5px; margin-right: 6px; display: none; gap: 6px; }
+.row:hover .acts, .row:focus-within .acts { display: flex; }
+.badge { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.badge.fail { color: var(--fail); background: var(--fail-soft); border-radius: 4px; padding: 1px 6px; font-weight: 500; }
+.act { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 1px 8px; font-size: 13px; }
+.act:hover { border-color: var(--accent); color: var(--accent); }
+.act.sure { border-color: var(--fail); color: var(--fail); }
+
+.empty { background: var(--surface); border-radius: 8px; padding: 28px; margin-top: 24px; max-width: 60ch; }
+.empty p { margin: 0 0 8px; }
+.empty code { font-family: var(--mono); background: var(--bg); padding: 1px 6px; border-radius: 4px; }
+.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; }
+.more { display: block; margin: 18px auto; }
+[hidden] { display: none !important; }
+.toast {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+  background: var(--ink); color: var(--bg);
+  border-radius: 7px; padding: 8px 16px; font-size: 14px;
+  opacity: 0; pointer-events: none; transition: opacity 0.15s;
+}
+.toast.on { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+
+@media (max-width: 820px) {
+  body { display: block; }
+  .folders { position: static; height: auto; max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--line); }
+  main { padding: 14px 14px 80px; }
+  .row { grid-template-columns: 46px minmax(0, 1fr); }
+  .side { grid-column: 2; padding: 0 0 6px; min-height: 0; flex-wrap: wrap; }
+  .acts { position: static; display: flex; margin: 0; }
+}
+</style>
+</head>
+<body>
+
+<aside class="folders">
+  <header>
+    <h1>Command Log</h1>
+    <p class="sum" id="sum"></p>
+    <input class="field" id="folderFilter" type="search" placeholder="Find a folder" aria-label="Find a folder">
+  </header>
+  <ul class="folder-list" id="folders"></ul>
+</aside>
+
+<main>
+  <div class="bar">
+    <input class="field" id="q" type="search" placeholder="Search commands and folders   ( / )" aria-label="Search commands and folders" autofocus>
+    <div class="seg" id="ranges" role="group" aria-label="Time range">
+      <button data-range="today">Today</button>
+      <button data-range="yesterday">Yesterday</button>
+      <button data-range="7">7 days</button>
+      <button data-range="30">30 days</button>
+      <button data-range="all">All</button>
+    </div>
+    <button class="toggle" id="failed" aria-pressed="false">Failed only</button>
+  </div>
+
+  <div class="strip-wrap">
+    <div class="strip" id="strip" role="group" aria-label="Commands per day, last 6 weeks"></div>
+    <div class="strip-ends"><span id="stripStart"></span><span>today</span></div>
+  </div>
+
+  <div class="chips" id="chips"></div>
+  <div id="list"></div>
+  <button class="toggle more" id="more" hidden>Show older commands</button>
+</main>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+
+const state = { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false };
+let home = "";
+let rows = [];
+let more = false;
+let loadSeq = 0;
+let allDirs = [];
+
+// Hues far enough apart that two folders are easy to tell apart.
+const HUES = [25, 55, 85, 130, 160, 195, 230, 262, 292, 325, 355];
+const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+
+function shortPath(p) {
+  if (!p) return "folder not recorded";
+  if (home && (p === home || p.startsWith(home + "/"))) return "~" + p.slice(home.length);
+  return p;
+}
+function hue(p) {
+  let h = 2166136261;
+  for (let i = 0; i < (p || "").length; i++) h = Math.imul(h ^ p.charCodeAt(i), 16777619);
+  return HUES[(h >>> 0) % HUES.length];
+}
+function dayTitle(d) {
+  const today = dayStart(new Date());
+  const diff = Math.round((today - d) / 864e5);
+  const name = d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+  return [name, diff === 0 ? "today" : diff === 1 ? "yesterday" : ""];
+}
+function ago(ts) {
+  const d = new Date(ts * 1000), today = dayStart(new Date());
+  const diff = Math.round((today - dayStart(d)) / 864e5);
+  if (diff === 0) return clock(ts);
+  if (diff === 1) return "yesterday";
+  if (diff < 7) return d.toLocaleDateString([], { weekday: "short" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: d.getFullYear() === today.getFullYear() ? undefined : "2-digit" });
+}
+function duration(ms) {
+  const s = ms / 1000;
+  if (s < 10) return s.toFixed(1) + "s";
+  if (s < 60) return Math.round(s) + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function timeWindow() {
+  const today = dayStart(new Date());
+  if (state.day) {
+    const [y, m, d] = state.day.split("-").map(Number);
+    const s = new Date(y, m - 1, d);
+    return [s / 1000, addDays(s, 1) / 1000];
+  }
+  if (state.range === "today") return [today / 1000, null];
+  if (state.range === "yesterday") return [addDays(today, -1) / 1000, today / 1000];
+  if (state.range === "7") return [addDays(today, -6) / 1000, null];
+  if (state.range === "30") return [addDays(today, -29) / 1000, null];
+  return [null, null];
+}
+function params(withTime = true) {
+  const p = new URLSearchParams();
+  if (state.q.trim()) p.set("q", state.q.trim());
+  if (state.nodir) p.set("nodir", "1");
+  else if (state.dir) { p.set("dir", state.dir); if (state.sub) p.set("sub", "1"); }
+  if (state.failed) p.set("failed", "1");
+  if (withTime) {
+    const [since, until] = timeWindow();
+    if (since != null) p.set("since", since);
+    if (until != null) p.set("until", until);
+  }
+  return p;
+}
+async function api(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+async function load(append = false) {
+  const seq = ++loadSeq;
+  const p = params();
+  if (append && rows.length) {
+    const last = rows[rows.length - 1];
+    p.set("bts", last.ts);
+    p.set("bid", last.id);
+  }
+  let data;
+  try {
+    data = await api("/api/commands?" + p);
+  } catch {
+    if (seq === loadSeq) showStopped();
+    return;
+  }
+  if (seq !== loadSeq) return;
+  home = data.home;
+  rows = append ? rows.concat(data.rows) : data.rows;
+  more = data.more;
+  renderList(data);
+  renderChips(data.total);
+  if (!append) { loadDays(); loadDirs(); }
+}
+
+async function loadDirs() {
+  try { allDirs = await api("/api/dirs"); } catch { return; }
+  renderDirs();
+}
+function renderDirs() {
+  const want = $("folderFilter").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const box = $("folders");
+  box.textContent = "";
+  let total = 0;
+  for (const d of allDirs) {
+    total += d.n;
+    const label = shortPath(d.cwd);
+    if (want.some((w) => !label.toLowerCase().includes(w))) continue;
+    const li = el("li");
+    const b = el("button", "folder");
+    const on = d.cwd ? state.dir === d.cwd && !state.nodir : state.nodir;
+    b.setAttribute("aria-pressed", on);
+    b.title = `${label}\n${d.n} commands`;
+    const dot = el("span", "dot");
+    dot.style.setProperty("--hue", hue(d.cwd));
+    const path = el("span", "path");
+    path.append(el("bdi", null, label));
+    b.append(dot, path, el("span", "when", ago(d.last)));
+    b.onclick = () => {
+      if (on) { state.dir = null; state.nodir = false; }
+      else if (d.cwd) { state.dir = d.cwd; state.nodir = false; }
+      else { state.dir = null; state.nodir = true; }
+      load();
+    };
+    li.append(b);
+    box.append(li);
+  }
+  $("sum").textContent = `${total.toLocaleString()} commands in ${allDirs.filter((d) => d.cwd).length.toLocaleString()} folders`;
+}
+
+async function loadDays() {
+  let data;
+  try { data = await api("/api/days?" + params(false)); } catch { return; }
+  const strip = $("strip");
+  strip.textContent = "";
+  const today = dayStart(new Date());
+  const max = Math.max(1, ...Object.values(data.days));
+  for (let i = data.span - 1; i >= 0; i--) {
+    const d = addDays(today, -i), key = isoDay(d), n = data.days[key] || 0;
+    const b = el("button", n ? "has" : "");
+    if (d.getDay() === 1) b.classList.add("weekstart");
+    b.setAttribute("aria-pressed", state.day === key);
+    b.title = `${d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}: ${n} commands`;
+    b.setAttribute("aria-label", b.title);
+    const bar = el("i");
+    bar.style.height = n ? Math.max(8, Math.sqrt(n / max) * 100) + "%" : "2px";
+    b.append(bar);
+    b.onclick = () => { state.day = state.day === key ? null : key; load(); };
+    strip.append(b);
+  }
+  $("stripStart").textContent = addDays(today, -(data.span - 1)).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function renderChips(total) {
+  const box = $("chips");
+  box.textContent = "";
+  const chip = (label, value, clear) => {
+    const c = el("span", "chip");
+    c.append(label + " ", el("code", null, value));
+    const x = el("button", "x", "×");
+    x.setAttribute("aria-label", `Remove ${label} filter`);
+    x.onclick = clear;
+    c.append(x);
+    box.append(c);
+  };
+  if (state.nodir) chip("Folder", "not recorded", () => { state.nodir = false; load(); });
+  if (state.dir) {
+    chip("Folder", shortPath(state.dir), () => { state.dir = null; load(); });
+    const lab = el("label", "check");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = state.sub;
+    cb.onchange = () => { state.sub = cb.checked; load(); };
+    lab.append(cb, "Include subfolders");
+    box.append(lab);
+  }
+  if (state.day) {
+    const [y, m, d] = state.day.split("-").map(Number);
+    chip("Day", new Date(y, m - 1, d).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }), () => { state.day = null; load(); });
+  }
+  box.append(el("span", "count", `${total.toLocaleString()} ${total === 1 ? "command" : "commands"}`));
+  for (const b of $("ranges").children) b.setAttribute("aria-pressed", !state.day && b.dataset.range === state.range);
+  $("failed").setAttribute("aria-pressed", state.failed);
+}
+
+function renderList(data) {
+  const list = $("list");
+  list.textContent = "";
+  $("more").hidden = !more;
+  if (!rows.length) {
+    const box = el("div", "empty");
+    if (!data.logged) {
+      box.append(el("p", null, "Nothing is logged yet."));
+      const p = el("p");
+      p.append("Open a new terminal and run any command. It shows up here with its time and folder.");
+      box.append(p);
+    } else {
+      box.append(el("p", null, "No commands match these filters."));
+      const b = el("button", "link", "Clear all filters");
+      b.onclick = clearAll;
+      box.append(b);
+    }
+    list.append(box);
+    return;
+  }
+  let dayKey = null, visit = null, visitCwd, visitRows;
+  const closeVisit = () => {
+    if (!visit) return;
+    const a = clock(visitRows[visitRows.length - 1].ts), b = clock(visitRows[0].ts);
+    visit.querySelector(".span").textContent = a === b ? a : `${a} to ${b}`;
+  };
+  for (const r of rows) {
+    const d = dayStart(new Date(r.ts * 1000)), key = isoDay(d);
+    if (key !== dayKey) {
+      closeVisit();
+      visit = null;
+      dayKey = key;
+      const [name, rel] = dayTitle(d);
+      const h = el("h2", "day", name);
+      if (rel) h.append(el("small", null, rel));
+      list.append(h);
+    }
+    if (!visit || r.cwd !== visitCwd) {
+      closeVisit();
+      visitCwd = r.cwd;
+      visitRows = [];
+      visit = el("section", "visit");
+      visit.style.setProperty("--hue", hue(r.cwd));
+      const head = el("button", "visit-head");
+      head.title = r.cwd ? "Show only this folder" : "Show only commands without a folder";
+      head.append(el("span", "where", shortPath(r.cwd)), el("span", "span"));
+      head.onclick = () => {
+        if (r.cwd) { state.dir = r.cwd; state.nodir = false; } else { state.dir = null; state.nodir = true; }
+        scrollTo({ top: 0 });
+        load();
+      };
+      visit.append(head);
+      list.append(visit);
+    }
+    visitRows.push(r);
+    visit.append(rowNode(r));
+  }
+  closeVisit();
+}
+
+function rowNode(r) {
+  const row = el("div", "row");
+  const t = el("time", null, clock(r.ts));
+  t.title = new Date(r.ts * 1000).toLocaleString();
+  const cmd = el("button", "cmd", r.cmd);
+  cmd.title = "Copy this command";
+  cmd.onclick = () => copy(r.cmd, "Copied");
+  const side = el("div", "side");
+  if (r.exit_code != null && r.exit_code !== 0) side.append(el("span", "badge fail", `exit ${r.exit_code}`));
+  if (r.dur_ms >= 1000) side.append(el("span", "badge", duration(r.dur_ms)));
+  const acts = el("div", "acts");
+  if (r.cwd) {
+    const withCd = el("button", "act", "Copy with cd");
+    withCd.title = "Copy as: cd <folder> && <command>";
+    withCd.onclick = () => copy(`cd ${quote(r.cwd)} && ${r.cmd}`, "Copied with cd");
+    acts.append(withCd);
+  }
+  const del = el("button", "act", "Delete");
+  del.onclick = async () => {
+    if (!del.classList.contains("sure")) {
+      del.classList.add("sure");
+      del.textContent = "Delete for good";
+      setTimeout(() => { del.classList.remove("sure"); del.textContent = "Delete"; }, 3500);
+      return;
+    }
+    const res = await fetch("/api/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Cmdlog": "1" },
+      body: JSON.stringify({ ids: [r.id] }),
+    });
+    if (res.ok) { toast("Deleted"); load(); } else toast("Could not delete");
+  };
+  acts.append(del);
+  side.append(acts);
+  row.append(t, cmd, side);
+  return row;
+}
+
+const quote = (s) => /^[\w@%+=:,./-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'";
+async function copy(text, msg) {
+  try { await navigator.clipboard.writeText(text); toast(msg); }
+  catch { toast("Copy failed. Select the text and press Ctrl+C."); }
+}
+let toastTimer;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("on"), 1400);
+}
+function showStopped() {
+  const list = $("list");
+  list.textContent = "";
+  const box = el("div", "empty");
+  box.append(el("p", null, "The viewer stopped."));
+  const p = el("p");
+  p.append("Start it again from a terminal with ", el("code", null, "cmdlog ui"), ", then reload this page.");
+  box.append(p);
+  list.append(box);
+  $("more").hidden = true;
+}
+function clearAll() {
+  Object.assign(state, { q: "", dir: null, nodir: false, sub: false, range: "all", day: null, failed: false });
+  $("q").value = "";
+  load();
+}
+
+let typing;
+$("q").addEventListener("input", (e) => {
+  clearTimeout(typing);
+  typing = setTimeout(() => { state.q = e.target.value; load(); }, 140);
+});
+$("folderFilter").addEventListener("input", renderDirs);
+$("ranges").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  state.range = b.dataset.range;
+  state.day = null;
+  load();
+});
+$("failed").onclick = () => { state.failed = !state.failed; load(); };
+$("more").onclick = () => load(true);
+new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting && more) load(true);
+}, { rootMargin: "600px" }).observe($("more"));
+document.addEventListener("keydown", (e) => {
+  const inField = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
+  if (e.key === "/" && !inField) { e.preventDefault(); $("q").focus(); $("q").select(); }
+  if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; state.q = ""; load(); }
+});
+addEventListener("focus", () => { if (scrollY < 200) load(); });
+// Keeps the viewer alive while this page is open. It stops by itself 15 minutes after the last page closes.
+setInterval(() => fetch("/api/ping").catch(() => {}), 60000);
+
+load();
+</script>
+</body>
+</html>

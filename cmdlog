@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""cmdlog: every shell command you ran, with time and folder."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = os.path.expanduser("~")
+DATA = Path(
+    os.environ.get("CMDLOG_DIR")
+    or Path(os.environ.get("XDG_DATA_HOME") or f"{HOME}/.local/share") / "cmdlog"
+)
+DB = DATA / "cmdlog.db"
+SPOOL = DATA / "spool.log"
+PIDFILE = DATA / "ui.pid"
+VERSION = "0.1.0"
+PORT = int(os.environ.get("CMDLOG_PORT", "8790"))
+IDLE_SECONDS = 15 * 60
+IMPORT_SESSION = "bash_history"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS commands(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL,
+  dur_ms INTEGER,
+  exit_code INTEGER,
+  cwd TEXT,
+  cmd TEXT NOT NULL,
+  session TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS commands_uniq ON commands(ts, session, cmd);
+CREATE INDEX IF NOT EXISTS commands_cwd ON commands(cwd, ts);
+"""
+
+
+# ---------- storage ----------
+
+def connect():
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = sqlite3.connect(DB, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    try:
+        os.chmod(DB, 0o600)
+    except OSError:
+        pass
+    return db
+
+
+def parse_spool(data):
+    chunks = data.split(b"\x1e\n")
+    # Whatever follows the last terminator is a record still being written.
+    for rec in chunks[:-1]:
+        parts = rec.decode("utf-8", "replace").lstrip("\n").split("\x1f", 6)
+        if len(parts) != 7 or parts[0] != "1":
+            continue
+        _, t0, dur, ec, sid, cwd, cmd = parts
+        cmd = cmd.strip()
+        if not cmd:
+            continue
+        try:
+            yield (
+                int(t0) / 1e6,
+                int(dur) // 1000 if dur else None,
+                int(ec),
+                cwd or None,
+                cmd,
+                sid,
+            )
+        except ValueError:
+            continue
+
+
+def ingest(db):
+    """Move records from the shell spool into the database."""
+    files = sorted(DATA.glob("spool.*.ingest"))
+    try:
+        if SPOOL.stat().st_size:
+            claimed = DATA / f"spool.{os.getpid()}.{time.time_ns()}.ingest"
+            os.rename(SPOOL, claimed)
+            # A shell that opened the spool just before the rename finishes its write.
+            time.sleep(0.03)
+            files.append(claimed)
+    except FileNotFoundError:
+        pass
+    for f in files:
+        try:
+            data = f.read_bytes()
+        except FileNotFoundError:
+            continue
+        with db:
+            db.executemany(
+                "INSERT OR IGNORE INTO commands(ts, dur_ms, exit_code, cwd, cmd, session)"
+                " VALUES(?,?,?,?,?,?)",
+                parse_spool(data),
+            )
+        f.unlink(missing_ok=True)
+
+
+def import_history(db, path):
+    """Load ~/.bash_history entries that carry a timestamp. The folder is unknown for these."""
+    row = db.execute(
+        "SELECT MIN(ts) FROM commands WHERE session != ?", (IMPORT_SESSION,)
+    ).fetchone()
+    cutoff = row[0] or time.time()
+    rows, ts, buf = [], None, []
+
+    def flush():
+        cmd = "\n".join(buf).strip()
+        if ts and cmd and ts < cutoff:
+            rows.append((float(ts), cmd, IMPORT_SESSION))
+
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError as e:
+        sys.exit(f"cmdlog: cannot read {path}: {e}")
+    for line in lines:
+        if re.fullmatch(r"#\d{9,11}", line):
+            flush()
+            ts, buf = int(line[1:]), []
+        else:
+            buf.append(line)
+    flush()
+    before = db.total_changes
+    with db:
+        db.executemany(
+            "INSERT OR IGNORE INTO commands(ts, cmd, session) VALUES(?,?,?)", rows
+        )
+    return db.total_changes - before
+
+
+# ---------- queries ----------
+
+def esc_like(s):
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def build_where(q=None, dir=None, sub=False, nodir=False, since=None, until=None,
+                failed=False, before=None):
+    w, p = [], []
+    for word in (q or "").split():
+        like = f"%{esc_like(word)}%"
+        w.append("(cmd LIKE ? ESCAPE '\\' OR cwd LIKE ? ESCAPE '\\')")
+        p += [like, like]
+    if nodir:
+        w.append("cwd IS NULL")
+    elif dir:
+        if sub:
+            w.append("(cwd = ? OR cwd LIKE ? ESCAPE '\\')")
+            p += [dir, esc_like(dir.rstrip("/")) + "/%"]
+        else:
+            w.append("cwd = ?")
+            p.append(dir)
+    if since is not None:
+        w.append("ts >= ?")
+        p.append(since)
+    if until is not None:
+        w.append("ts < ?")
+        p.append(until)
+    if failed:
+        w.append("exit_code IS NOT NULL AND exit_code != 0")
+    if before:
+        w.append("(ts < ? OR (ts = ? AND id < ?))")
+        p += [before[0], before[0], before[1]]
+    return ("WHERE " + " AND ".join(w)) if w else "", p
+
+
+def select(db, flt, limit=0, before=None):
+    w, p = build_where(before=before, **flt)
+    sql = f"SELECT id, ts, dur_ms, exit_code, cwd, cmd FROM commands {w} ORDER BY ts DESC, id DESC"
+    if limit:
+        sql += " LIMIT ?"
+        p.append(limit)
+    return db.execute(sql, p).fetchall()
+
+
+# ---------- time and text helpers ----------
+
+def midnight(d=None):
+    return dt.datetime.combine(d or dt.date.today(), dt.time.min)
+
+
+def parse_when(s):
+    s = s.strip().lower()
+    if s == "today":
+        return midnight().timestamp()
+    if s == "yesterday":
+        return (midnight() - dt.timedelta(days=1)).timestamp()
+    m = re.fullmatch(r"(\d+)\s*([mhdw])", s)
+    if m:
+        unit = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}[m.group(2)]
+        return (dt.datetime.now() - dt.timedelta(**{unit: int(m.group(1))})).timestamp()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            pass
+    sys.exit(f"cmdlog: cannot read the time '{s}'. Use 3d, 12h, 2w, today, yesterday or 2026-12-28.")
+
+
+def shell_cwd():
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.samefile(pwd, os.getcwd()):
+            return pwd
+    except OSError:
+        pass
+    return os.getcwd()
+
+
+def short(path, width=0):
+    if not path:
+        return "?"
+    if path == HOME or path.startswith(HOME + "/"):
+        path = "~" + path[len(HOME):]
+    if width and len(path) > width:
+        path = "…" + path[-(width - 1):]
+    return path
+
+
+def day_label(d):
+    today = dt.date.today()
+    name = d.strftime("%a %d %b") if d.year == today.year else d.strftime("%a %d %b %Y")
+    if d == today:
+        return f"{name}  (today)"
+    if d == today - dt.timedelta(days=1):
+        return f"{name}  (yesterday)"
+    return name
+
+
+def fmt_dur(ms):
+    s = ms / 1000
+    if s < 10:
+        return f"{s:.1f}s"
+    if s < 60:
+        return f"{s:.0f}s"
+    m, s = divmod(int(s), 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def one_line(cmd):
+    return " ↵ ".join(l.strip() for l in cmd.splitlines() if l.strip())
+
+
+class Paint:
+    def __init__(self, stream):
+        self.on = stream.isatty() and "NO_COLOR" not in os.environ
+
+    def __call__(self, code, s):
+        return f"\x1b[{code}m{s}\x1b[0m" if self.on else s
+
+
+def print_rows(rows, a, show_dir=True):
+    if not rows:
+        print("No commands found.")
+        return
+    paint = Paint(sys.stdout)
+    tty = sys.stdout.isatty()
+    width = shutil.get_terminal_size((120, 24)).columns if tty else 10**6
+    dirs = [short(r["cwd"], 32) for r in rows]
+    dirw = max(map(len, dirs)) if show_dir else 0
+    idw = len(str(max(r["id"] for r in rows))) if a.ids else 0
+    day = None
+    for r, d in zip(rows, dirs):
+        t = dt.datetime.fromtimestamp(r["ts"])
+        if t.date() != day:
+            day = t.date()
+            print(("\n" if r is not rows[0] else "") + paint("1", day_label(day)))
+        failed = r["exit_code"] not in (None, 0)
+        tail = ""
+        if failed:
+            tail += f"  exit {r['exit_code']}"
+        if r["dur_ms"] and r["dur_ms"] >= 1000:
+            tail += "  " + fmt_dur(r["dur_ms"])
+        head = f"  {t:%H:%M}  "
+        if a.ids:
+            head += f"{r['id']:>{idw}}  "
+        used = len(head) + (dirw + 2 if show_dir else 0) + len(tail)
+        if a.full:
+            cmd = ("\n" + " " * (used - len(tail))).join(r["cmd"].splitlines())
+        else:
+            cmd = one_line(r["cmd"])
+            room = max(width - used, 20)
+            if len(cmd) > room:
+                cmd = cmd[: room - 1] + "…"
+        line = paint("2", head)
+        if show_dir:
+            line += paint("36", d.ljust(dirw)) + "  "
+        line += cmd + paint("31" if failed else "2", tail)
+        print(line)
+
+
+# ---------- commands ----------
+
+def filters(a, default_dir=None):
+    d = default_dir
+    if getattr(a, "dir", None):
+        d = os.path.normpath(os.path.join(shell_cwd(), os.path.expanduser(a.dir)))
+    since = parse_when(a.since) if a.since else None
+    until = parse_when(a.until) if a.until else None
+    if a.day:
+        since = midnight(dt.datetime.fromtimestamp(parse_when(a.day)).date()).timestamp()
+        until = since + 86400
+    words = " ".join(getattr(a, "words", None) or [])
+    return dict(q=words, dir=d, sub=a.recursive, since=since, until=until, failed=a.failed)
+
+
+def cmd_list(a, db):
+    flt = filters(a)
+    rows = select(db, flt, a.limit if a.limit is not None else 40)
+    print_rows(rows[::-1], a)
+
+
+def cmd_here(a, db):
+    flt = filters(a, default_dir=shell_cwd())
+    rows = select(db, flt, a.limit if a.limit is not None else 40)
+    print_rows(rows[::-1], a, show_dir=a.recursive)
+
+
+def cmd_span(a, db):
+    flt = filters(a)
+    start = midnight()
+    if a.command == "yesterday":
+        flt["since"] = (start - dt.timedelta(days=1)).timestamp()
+        flt["until"] = start.timestamp()
+    elif a.command == "week":
+        flt["since"] = (start - dt.timedelta(days=6)).timestamp()
+    else:
+        flt["since"] = start.timestamp()
+    rows = select(db, flt, a.limit or 0)
+    print_rows(rows[::-1], a)
+
+
+def cmd_dirs(a, db):
+    flt = filters(a)
+    words = flt.pop("q")
+    w, p = build_where(**flt)
+    rows = db.execute(
+        f"SELECT cwd, COUNT(*) n, MAX(ts) last FROM commands {w}"
+        " GROUP BY cwd ORDER BY last DESC", p
+    ).fetchall()
+    words = words.lower().split()
+    rows = [r for r in rows if r["cwd"] and all(x in r["cwd"].lower() for x in words)]
+    rows = rows[: a.limit if a.limit is not None else 30]
+    if not rows:
+        print("No folders found.")
+        return
+    paint = Paint(sys.stdout)
+    print(paint("2", f"{'runs':>6}  {'last used':<17}  folder"))
+    today = dt.date.today()
+    for r in rows:
+        t = dt.datetime.fromtimestamp(r["last"])
+        if t.date() == today:
+            when = f"today {t:%H:%M}"
+        elif t.date() == today - dt.timedelta(days=1):
+            when = f"yesterday {t:%H:%M}"
+        else:
+            when = t.strftime("%d %b %Y" if t.year != today.year else "%a %d %b %H:%M")
+        print(f"{r['n']:>6}  {when:<17}  " + paint("36", short(r["cwd"])))
+
+
+def cmd_top(a, db):
+    w, p = build_where(**filters(a))
+    rows = db.execute(
+        f"SELECT cmd, COUNT(*) n FROM commands {w} GROUP BY cmd ORDER BY n DESC, MAX(ts) DESC LIMIT ?",
+        p + [a.limit if a.limit is not None else 20],
+    ).fetchall()
+    width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else 10**6
+    for r in rows:
+        cmd = one_line(r["cmd"])
+        if len(cmd) > width - 9:
+            cmd = cmd[: width - 10] + "…"
+        print(f"{r['n']:>6}  {cmd}")
+
+
+def fzf_lines(db, dir):
+    flt = dict(dir=dir, sub=True) if dir else {}
+    w, p = build_where(**flt)
+    rows = db.execute(
+        f"SELECT MAX(id) id, MAX(ts) ts, cwd, cmd FROM commands {w}"
+        " GROUP BY cmd, cwd ORDER BY ts DESC LIMIT 20000", p
+    ).fetchall()
+    out = []
+    for r in rows:
+        t = dt.datetime.fromtimestamp(r["ts"])
+        out.append(
+            f"{r['id']}\t\x1b[2m{t:%d %b %y %H:%M}\x1b[0m\t"
+            f"\x1b[36m{short(r['cwd'], 30):<30}\x1b[0m\t{one_line(r['cmd'])}"
+        )
+    return out
+
+
+def cmd_fzf_feed(a, db):
+    sys.stdout.write("\n".join(fzf_lines(db, a.dir)) + "\n")
+
+
+def cmd_pick(a, db):
+    if not shutil.which("fzf"):
+        sys.exit("cmdlog: pick needs fzf (sudo apt install fzf)")
+    here = shell_cwd()
+    me = shlex.quote(os.path.abspath(sys.argv[0]))
+    lines = [] if a.all else fzf_lines(db, here)
+    prompt = "this folder> "
+    if not lines:
+        lines, prompt = fzf_lines(db, None), "all folders> "
+    if not lines:
+        sys.exit("cmdlog: nothing logged yet")
+    res = subprocess.run(
+        [
+            "fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--tiebreak=index",
+            "--height=60%", "--layout=reverse", "--no-multi", f"--prompt={prompt}",
+            "--header=enter puts it on the prompt   ctrl-a all folders   ctrl-o this folder",
+            f"--bind=ctrl-a:reload({me} _fzf)+change-prompt(all folders> )",
+            f"--bind=ctrl-o:reload({me} _fzf --dir {shlex.quote(here)})+change-prompt(this folder> )",
+        ],
+        input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        sys.exit(1)
+    row = db.execute(
+        "SELECT cmd FROM commands WHERE id = ?", (res.stdout.split("\t", 1)[0],)
+    ).fetchone()
+    if row:
+        print(row["cmd"])
+
+
+def cmd_forget(a, db):
+    if a.match:
+        rows = db.execute(
+            "SELECT id, ts, dur_ms, exit_code, cwd, cmd FROM commands"
+            " WHERE cmd LIKE ? ESCAPE '\\' ORDER BY ts",
+            (f"%{esc_like(a.match)}%",),
+        ).fetchall()
+        if not rows:
+            print("No commands match.")
+            return
+        a.ids, a.full = True, False
+        print_rows(rows, a)
+        if not a.yes and input(f"\nDelete these {len(rows)} entries? [y/N] ").lower() != "y":
+            print("Nothing deleted.")
+            return
+        ids = [r["id"] for r in rows]
+    elif a.id:
+        ids = a.id
+    else:
+        sys.exit("cmdlog: give entry ids (see them with --ids) or --match TEXT")
+    with db:
+        db.executemany("DELETE FROM commands WHERE id = ?", [(i,) for i in ids])
+    print(f"Deleted {db.total_changes} entries.")
+
+
+def cmd_stats(a, db):
+    total, first, ndirs, failed = db.execute(
+        "SELECT COUNT(*), MIN(ts), COUNT(DISTINCT cwd),"
+        " SUM(exit_code IS NOT NULL AND exit_code != 0) FROM commands"
+    ).fetchone()
+    today = db.execute(
+        "SELECT COUNT(*) FROM commands WHERE ts >= ?", (midnight().timestamp(),)
+    ).fetchone()[0]
+    print(f"commands   {total}")
+    print(f"today      {today}")
+    print(f"folders    {ndirs}")
+    print(f"failed     {failed or 0}")
+    if first:
+        print(f"since      {dt.datetime.fromtimestamp(first):%d %b %Y}")
+    print(f"database   {DB}")
+
+
+def cmd_import(a, db):
+    n = import_history(db, a.file or f"{HOME}/.bash_history")
+    print(f"Imported {n} commands from bash history. Their folder is not known.")
+
+
+# ---------- browser view ----------
+
+def ping():
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/ping", timeout=0.5) as r:
+            return json.load(r).get("app") == "cmdlog"
+    except Exception:
+        return False
+
+
+def port_busy():
+    import socket
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def cmd_ui(a, db):
+    url = f"http://127.0.0.1:{PORT}/"
+    if a.stop:
+        try:
+            pid = int(PIDFILE.read_text())
+            if b"cmdlog" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                os.kill(pid, signal.SIGTERM)
+                print("Stopped.")
+                return
+        except (OSError, ValueError):
+            pass
+        print("The viewer is not running.")
+        return
+    if not ping():
+        if port_busy():
+            sys.exit(f"cmdlog: port {PORT} is used by another program. Set CMDLOG_PORT to a free port.")
+        log = open(DATA / "ui.log", "ab")
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(sys.argv[0]), "serve"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+        for _ in range(50):
+            if ping():
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit(f"cmdlog: the viewer did not start. See {DATA / 'ui.log'}")
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print(url)
+        return
+    browser = None if a.tab else next(
+        (b for b in ("google-chrome", "chromium", "chromium-browser", "brave-browser") if shutil.which(b)),
+        None,
+    )
+    argv = [browser, f"--app={url}"] if browser else ["xdg-open", url]
+    subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    print(url)
+
+
+def cmd_serve(a, db):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    db.close()
+    page = Path(__file__).resolve().parent / "ui.html"
+    hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+    last_seen = [time.time()]
+
+    def num(q, key):
+        try:
+            return float(q[key])
+        except (KeyError, ValueError):
+            return None
+
+    def web_filters(q, with_time=True):
+        return dict(
+            q=q.get("q"), dir=q.get("dir"), sub=q.get("sub") == "1",
+            nodir=q.get("nodir") == "1", failed=q.get("failed") == "1",
+            since=num(q, "since") if with_time else None,
+            until=num(q, "until") if with_time else None,
+        )
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, body, ctype="application/json", code=200):
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';"
+                " connect-src 'self'; img-src data:; frame-ancestors 'none'",
+            )
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            # The Host check stops DNS rebinding from another site reading the log.
+            if self.headers.get("Host") in hosts:
+                last_seen[0] = time.time()
+                return True
+            self.reply({"error": "forbidden"}, code=403)
+            return False
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if u.path == "/":
+                return self.reply(page.read_bytes(), "text/html; charset=utf-8")
+            if u.path == "/api/ping":
+                return self.reply({"app": "cmdlog"})
+            con = connect()
+            try:
+                if u.path == "/api/commands":
+                    before = (num(q, "bts"), int(num(q, "bid") or 0)) if "bts" in q else None
+                    if not before:
+                        ingest(con)
+                    flt = web_filters(q)
+                    limit = min(int(num(q, "limit") or 300), 2000)
+                    rows = select(con, flt, limit + 1, before)
+                    w, p = build_where(**flt)
+                    total = con.execute(f"SELECT COUNT(*) FROM commands {w}", p).fetchone()[0]
+                    logged = con.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
+                    return self.reply({
+                        "rows": [dict(r) for r in rows[:limit]],
+                        "more": len(rows) > limit,
+                        "total": total, "logged": logged, "home": HOME,
+                    })
+                if u.path == "/api/dirs":
+                    rows = con.execute(
+                        "SELECT cwd, COUNT(*) n, MAX(ts) last FROM commands"
+                        " GROUP BY cwd ORDER BY last DESC LIMIT 2000"
+                    ).fetchall()
+                    return self.reply([dict(r) for r in rows])
+                if u.path == "/api/days":
+                    span = min(int(num(q, "span") or 42), 400)
+                    flt = web_filters(q, with_time=False)
+                    flt["since"] = (midnight() - dt.timedelta(days=span - 1)).timestamp()
+                    w, p = build_where(**flt)
+                    rows = con.execute(
+                        f"SELECT date(ts, 'unixepoch', 'localtime') day, COUNT(*) n FROM commands {w}"
+                        " GROUP BY day", p
+                    ).fetchall()
+                    return self.reply({"span": span, "days": {r["day"]: r["n"] for r in rows}})
+            finally:
+                con.close()
+            self.reply({"error": "not found"}, code=404)
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            origin = self.headers.get("Origin")
+            # A custom header cannot be sent cross-site without a preflight, which this server never answers.
+            if self.headers.get("X-Cmdlog") != "1" or (origin and urlparse(origin).netloc not in hosts):
+                return self.reply({"error": "forbidden"}, code=403)
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                ids = [int(i) for i in body["ids"]]
+            except (ValueError, KeyError, TypeError):
+                return self.reply({"error": "bad request"}, code=400)
+            if urlparse(self.path).path != "/api/delete":
+                return self.reply({"error": "not found"}, code=404)
+            con = connect()
+            try:
+                with con:
+                    con.executemany("DELETE FROM commands WHERE id = ?", [(i,) for i in ids])
+                self.reply({"deleted": con.total_changes})
+            finally:
+                con.close()
+
+    def stop_when_idle():
+        while True:
+            time.sleep(30)
+            if time.time() - last_seen[0] > IDLE_SECONDS:
+                PIDFILE.unlink(missing_ok=True)
+                os._exit(0)
+
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.daemon_threads = True
+    PIDFILE.write_text(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *_: (PIDFILE.unlink(missing_ok=True), os._exit(0)))
+    threading.Thread(target=stop_when_idle, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        PIDFILE.unlink(missing_ok=True)
+
+
+# ---------- entry ----------
+
+def main():
+    flt = argparse.ArgumentParser(add_help=False)
+    flt.add_argument("-n", "--limit", type=int, help="how many to show (0 = all)")
+    flt.add_argument("-d", "--dir", help="only this folder")
+    flt.add_argument("-r", "--recursive", action="store_true", help="include subfolders")
+    flt.add_argument("--since", help="3d, 12h, 2w, today, yesterday or 2026-12-28")
+    flt.add_argument("--until", help="same forms as --since")
+    flt.add_argument("--day", help="one day: today, yesterday or 2026-12-28")
+    flt.add_argument("-f", "--failed", action="store_true", help="only commands that failed")
+    flt.add_argument("--full", action="store_true", help="do not cut long commands")
+    flt.add_argument("--ids", action="store_true", help="show entry ids")
+
+    ap = argparse.ArgumentParser(
+        prog="cmdlog",
+        description="Every shell command you ran, with time and folder.",
+        epilog="Plain words search: cmdlog docker compose. A command typed with a leading space is not logged.",
+    )
+    ap.add_argument("--version", action="version", version=f"cmdlog {VERSION}")
+    sub = ap.add_subparsers(dest="command", metavar="command", title="commands")
+
+    def add(name, fn, help=None, parents=(flt,), aliases=()):
+        kw = {"help": help} if help else {}
+        p = sub.add_parser(name, parents=list(parents), aliases=list(aliases), **kw)
+        p.set_defaults(fn=fn)
+        return p
+
+    add("recent", cmd_list, "latest commands (the default)")
+    add("here", cmd_here, "commands run in this folder, -r adds subfolders")
+    add("today", cmd_span, "everything from today")
+    add("yesterday", cmd_span, "everything from yesterday")
+    add("week", cmd_span, "the last 7 days")
+    add("s", cmd_list, "search command text and folder", aliases=["search"]).add_argument("words", nargs="*")
+    add("dirs", cmd_dirs, "folders you worked in, latest first").add_argument("words", nargs="*")
+    add("top", cmd_top, "commands you run most")
+    add("pick", cmd_pick, "choose a command with fzf (Alt+H in the shell)", parents=()).add_argument(
+        "-a", "--all", action="store_true", help="start with all folders")
+    p = add("ui", cmd_ui, "open the browser view", parents=())
+    p.add_argument("--stop", action="store_true", help="stop the viewer")
+    p.add_argument("--tab", action="store_true", help="open as a normal browser tab")
+    p = add("forget", cmd_forget, "delete entries by id or by text", parents=())
+    p.add_argument("id", nargs="*", type=int)
+    p.add_argument("--match", help="delete every command containing this text")
+    p.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    add("stats", cmd_stats, "totals and where the data lives", parents=())
+    add("import-history", cmd_import, "load old commands from ~/.bash_history", parents=()).add_argument(
+        "file", nargs="?")
+    add("serve", cmd_serve, parents=())
+    add("_fzf", cmd_fzf_feed, parents=()).add_argument("--dir")
+
+    argv = sys.argv[1:]
+    known = set(sub.choices)
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["recent"] + argv
+    elif argv[0] not in known and not argv[0].startswith("-"):
+        argv = ["s"] + argv
+    a = ap.parse_args(argv)
+
+    db = connect()
+    if a.command not in ("serve", "_fzf"):
+        ingest(db)
+    try:
+        a.fn(a, db)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
